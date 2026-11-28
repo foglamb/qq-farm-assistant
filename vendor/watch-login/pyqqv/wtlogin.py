@@ -76,9 +76,11 @@ class ClientProfile:
         return f"|{imei}|{self.apk_name}".encode()
 
 
-# 手表两个版本画像（sample 里的 PROFILE_ANDROID_WATCH / _208）
-PROFILE_WATCH_205 = ClientProfile(sub_appid=537061176, apk_ver=b"2.0.5", apk_name="A2.0.5")
-PROFILE_WATCH_208 = ClientProfile(sub_appid=537061176, apk_ver=b"2.0.8", apk_name="A2.0.8")
+# 手表两个版本画像。`oicq` 的 device.js 里 `apk[3] = { ...apk[1] }` 只覆盖
+# `subid`，所以 name/sign/bitmap/sigmap 全部沿用手机版 apk[1]；把 name 当成
+# 手表自己的 "A2.0.5" 会让 ksid 与 0x16 里的包版本互相矛盾，服务端直接判超时。
+PROFILE_WATCH_205 = ClientProfile(sub_appid=537061176, apk_ver=b"4.0.2")
+PROFILE_WATCH_208 = ClientProfile(sub_appid=537061176, apk_ver=b"4.0.2")
 
 
 # ---------------------------------------------------------------------------
@@ -355,9 +357,31 @@ def parse_0a_envelope(frame: bytes) -> Dict[str, object]:
 
 
 def decrypt_0a_payload(frame: bytes, key: bytes) -> bytes:
-    """0x0A 外壳 + TEA(key) -> 明文（登录类回包）。"""
+    """0x0A 外壳 + TEA -> 明文（登录类回包）。
+
+    The envelope flag is advisory, not authoritative: ``trans_emp`` requests are
+    sent with ``enc = 0x02`` yet the live server answers with the zero key while
+    the loopback fixtures answer with the ECDH share key. Try the key implied by
+    the flag first, then the caller's key, so both a real reply and a hydrated
+    fixture decrypt without guessing at the call site.
+    """
     env = parse_0a_envelope(frame)
-    return tea_decrypt(env["cipher"], key)  # type: ignore[arg-type]
+    enc = env.get("enc")
+    cipher = env["cipher"]
+    zero = b"\x00" * 16
+    candidates = [zero, key] if enc == wire.ENC_BUF16 else [key, zero]
+    if enc == wire.ENC_NONE:
+        return cipher  # type: ignore[return-value]
+    seen = set()
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        try:
+            return tea_decrypt(cipher, candidate)  # type: ignore[arg-type]
+        except Exception:  # noqa: BLE001 - bad padding is the expected miss
+            continue
+    return tea_decrypt(cipher, key)  # type: ignore[arg-type]
 
 
 class WtError(RuntimeError):
@@ -444,16 +468,35 @@ def parse_pskeys(buf: bytes) -> Dict[str, str]:
 
 
 def parse_fetch_qrcode_response(payload: bytes) -> Dict[str, object]:
-    """取码回包（已解密）：`55B | u16 len sig | sig | u16 | TLV*`，0x17 = PNG。"""
-    if len(payload) < 55:
+    """取码回包：``55B 头 | 长度 | sig | u16 | TLV*``，0x17 为二维码 PNG。
+
+    Two length encodings exist and both are in the wild:
+
+    * the live server pads the field with two zero u32 before a **u32** length;
+    * the loopback fixtures (and the upstream JS slice) use a bare **u16** length.
+
+    Read a u32 and fall back to u16 when the u32 does not describe a plausible
+    signature, so one parser covers a real reply and a hydrated fixture.
+    """
+    if len(payload) < 57:
         raise WtError("fetch qrcode response too short")
     pos = 55
-    sig_len = struct.unpack(">H", payload[pos : pos + 2])[0]
-    pos += 2
-    sig = payload[pos : pos + sig_len]
-    pos += sig_len + 2
-    tlvs = wire.read_tlvs(payload[pos:])
-    return {"qrsig": sig, "png": tlvs.get(0x17, b""), "tlvs": tlvs}
+    limit = min(len(payload) - 4, 55 + 16)
+    while pos <= limit:
+        declared = struct.unpack(">I", payload[pos : pos + 4])[0]
+        if 0 < declared <= 512 and pos + 4 + declared + 2 <= len(payload):
+            sig = payload[pos + 4 : pos + 4 + declared]
+            tlvs = wire.read_tlvs(payload[pos + 4 + declared + 2 :])
+            if tlvs:
+                return {"qrsig": sig, "png": tlvs.get(0x17, b""), "tlvs": tlvs}
+        short = struct.unpack(">H", payload[pos : pos + 2])[0]
+        if 0 < short <= 512 and pos + 2 + short + 2 <= len(payload):
+            sig = payload[pos + 2 : pos + 2 + short]
+            tlvs = wire.read_tlvs(payload[pos + 2 + short + 2 :])
+            if tlvs:
+                return {"qrsig": sig, "png": tlvs.get(0x17, b""), "tlvs": tlvs}
+        pos += 1
+    raise WtError("fetch qrcode response has no signature length")
 
 
 def parse_query_qrcode_response(payload: bytes) -> Dict[str, object]:
