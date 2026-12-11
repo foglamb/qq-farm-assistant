@@ -18,9 +18,9 @@ function registerAdminQqLoginRoutes({ app, requireAdminToken, qqLogin, provider,
   app.post('/api/qq-login/sessions', requireAdminToken, run(async (req, res) => {
     const target = getQqUpdateTarget(provider, req.currentUser.id, req.body?.targetAccountId, req.currentUser.role);
     const protocol = req.body?.protocol || 'napcat';
-    const restoreUin = protocol === 'pad' && req.body?.restore === true && target?.qqLoginProtocol === 'pad' ? String(target.uin || target.qq || '') : '';
+    const restoreUin = ['pad', 'watch'].includes(protocol) && req.body?.restore === true && target?.qqLoginProtocol === protocol ? String(target.uin || target.qq || '') : '';
     const restoreProfile = restoreUin && target?.qqLoginProfile ? String(target.qqLoginProfile) : '';
-    if (req.body?.restore === true && (!restoreUin || !restoreProfile)) throw new QqScanError('当前账号没有可恢复的 AndroidPad 会话', 400, 'configuration');
+    if (req.body?.restore === true && (!restoreUin || !restoreProfile)) throw new QqScanError(`当前账号没有可恢复的 ${protocol === 'watch' ? '手表协议' : 'AndroidPad'} 会话`, 400, 'configuration');
     // The service compares an absolute directory against its own profile root, so
     // resolve the stored profile id here instead of handing over the bare id.
     let restoreDirectory = '';
@@ -97,7 +97,8 @@ function registerAdminQqLoginRoutes({ app, requireAdminToken, qqLogin, provider,
     const accounts = provider.getAccounts().accounts.filter(account => req.currentUser.role === 'admin' || account.userId === req.currentUser.id);
     const data = accounts.map(account => {
       let uin = '';
-      if (account.qqLoginProtocol === 'pad' && account.qqLoginProfile) {
+      // Both AndroidPad and Watch keep a saved identity.json in their profile.
+      if (['pad', 'watch'].includes(account.qqLoginProtocol) && account.qqLoginProfile) {
         try {
           const profile = require('node:path').join(require('../config/runtime-paths').getDataDir(), 'qq-login', 'profiles', String(account.qqLoginProfile));
           const identity = JSON.parse(require('node:fs').readFileSync(require('node:path').join(profile, 'identity.json'), 'utf8'));

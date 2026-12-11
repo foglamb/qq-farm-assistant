@@ -5,6 +5,7 @@ const { spawn } = require('node:child_process');
 const { getDataDir, getProgramRoot } = require('../config/runtime-paths');
 const { credentialMetadata } = require('./code-lifecycle');
 const { padLaunch } = require('./pad-login-launch');
+const { watchLaunch } = require('./watch-login-launch');
 
 const PREFIX = Buffer.from('QQFARM_LOGIN:');
 const MAX_LINE = 3 * 1024 * 1024;
@@ -75,6 +76,7 @@ class QqLoginService {
     this.spawn = options.spawn || spawn;
     this.getLaunch = options.getLaunch || (() => nativeLaunch(this.environment));
     this.getPadLaunch = options.getPadLaunch || (() => padLaunch(this.environment));
+    this.getWatchLaunch = options.getWatchLaunch || (() => watchLaunch(this.environment));
     this.defaultProtocol = options.defaultProtocol || this.environment.QQ_LOGIN_PROTOCOL || 'napcat';
     this.dataDir = options.dataDir || path.join(getDataDir(), 'qq-login');
     this.maxSessions = Number(options.maxSessions ?? this.environment.QQ_LOGIN_MAX_SESSIONS ?? 3);
@@ -108,8 +110,9 @@ class QqLoginService {
   resolveLaunch(options = {}) {
     const protocol = options.protocol || options.qqLoginProtocol || this.defaultProtocol;
     if (protocol === 'pad') return this.getPadLaunch();
+    if (protocol === 'watch') return this.getWatchLaunch();
     if (protocol === 'napcat') return { protocol: 'napcat', ...this.getLaunch() };
-    throw new QqScanError('QQ 登录协议无效，请选择 AndroidPad 或 NapCat', 400, 'configuration');
+    throw new QqScanError('QQ 登录协议无效，请选择 AndroidPad、NapCat 或手表协议', 400, 'configuration');
   }
 
   status({ owner, admin = false } = {}) {
@@ -145,7 +148,9 @@ class QqLoginService {
       if (options.userId) fs.writeFileSync(path.join(directory, 'owner.json'), JSON.stringify({ userId: options.userId, targetUserId: options.targetUserId ?? null }), { mode: 0o600 });
       const args = launch.protocol === 'pad'
         ? [...launch.argsPrefix, '--json-lines', directory]
-        : launch.electron ? ['--no-sandbox'] : [launch.host, launch.runtime, directory];
+        : launch.protocol === 'watch'
+          ? [launch.host, directory]
+          : launch.electron ? ['--no-sandbox'] : [launch.host, launch.runtime, directory];
       const environment = options.nativeProxyURL !== undefined ? { ...this.environment, QQ_LOGIN_SOCKS_PROXY: options.nativeProxyURL } : this.environment;
       const env = helperEnvironment(directory, launch, environment);
       if (launch.protocol === 'pad') env.PAD_DEVICE_PROFILE = this.environment.PAD_DEVICE_PROFILE || path.join(this.dataDir, 'pad-device.json');
@@ -177,6 +182,10 @@ class QqLoginService {
       if (launch.protocol === 'pad') {
         const mode = options.restoreUin ? 'restore' : startPassword ? 'password' : 'qr';
         item.child.stdin.write(`${JSON.stringify({ command: 'start', mode, uin: String(options.restoreUin || options.uin || ''), ...(startPassword ? { password: startPassword } : {}) })}\n`);
+      } else if (launch.protocol === 'watch') {
+        // The watch host can restore its durable ticket profile without a QR.
+        const mode = options.restoreUin ? 'restore' : 'qr';
+        item.child.stdin.write(`${JSON.stringify({ command: 'start', mode, uin: String(options.restoreUin || options.uin || '') })}\n`);
       }
       item.child.on('error', () => this.fail(item, 'QQ 扫码组件无法启动，请检查部署文件'));
       const exited = () => {
@@ -443,7 +452,10 @@ class QqLoginService {
     if (this.retiredUsers.has(userId) || this.suspendedUsers.has(userId)) throw new QqScanError('用户已停用', 403);
     if (!item.uin || item.identityChanged || item.nativePhase === 'offline') throw new QqScanError('QQ 登录态不可用，请重新扫码更新', 409);
     if (item.disposed || item.stopping || item.exited) throw new QqScanError('QQ 登录进程已结束，请重新扫码更新', 503, 'temporary');
-    if (!fs.existsSync(path.join(item.directory, 'qq-data'))) throw new QqScanError('QQ 未生成可恢复的登录态，请重新扫码更新', 409);
+    const hasRecoveryProfile = item.protocol === 'watch'
+      ? fs.existsSync(path.join(item.directory, 'watch-session.json'))
+      : fs.existsSync(path.join(item.directory, 'qq-data'));
+    if (!hasRecoveryProfile) throw new QqScanError('QQ 未生成可恢复的登录态，请重新扫码更新', 409);
     const identityFile = path.join(item.directory, 'identity.json');
     fs.writeFileSync(identityFile, JSON.stringify({ userId, uin: item.uin }), { mode: 0o600 });
     item.retainDirectory = true;
