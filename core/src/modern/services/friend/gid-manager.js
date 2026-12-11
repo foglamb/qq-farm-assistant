@@ -5,4 +5,5 @@ module.exports = {
   fetchFriendsByGids: api.fetchFriendsByGids,
   fetchAllFriendsForScene: api.fetchAllFriendsForScene,
   syncKnownFriendGidsFromRecentVisitorsOnce: api.syncKnownFriendGidsFromRecentVisitorsOnce,
+  postToMaster: api.postToMaster,
 };
