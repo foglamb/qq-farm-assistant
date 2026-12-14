@@ -34,9 +34,9 @@ async function getCode(requestId='') {
   if (requesting) { emit('state',{phase:'error',message:'QQ 正在取码，稍后重试',reason:'busy',requestId}); return; }
   requesting=true; phase('requesting');
   try {
-    const {code}=await requestFarmCode(session,{appId:'1112386029',timeoutMs:20000});
+    const {code,expiresAt}=await requestFarmCode(session,{appId:'1112386029',timeoutMs:20000});
     if (shuttingDown || current==='offline') return;
-    emit('code',{code,...(requestId?{requestId}:{})});
+    emit('code',{code,...(expiresAt?{expiresAt}:{}),...(requestId?{requestId}:{})});
     requesting=false; phase('success');
   } catch(error) {
     requesting=false;
@@ -46,6 +46,8 @@ async function getCode(requestId='') {
 }
 globalThis.__qqFarmLogin = {
   setLogin(value){login=value;},
+  recovery(value){emit('diagnostic',{event:'napcat_recovery',...value});},
+  recoveryResult(value){emit('diagnostic',{event:'napcat_quick_result',...value});},
   phase,
   loginFailed(type,code){phase(type===1&&code===3?'expired':'login_failed');},
   qr(event){
@@ -62,7 +64,9 @@ globalThis.__qqFarmLogin = {
     session=value;
     const startedAt=Date.now();
     try {
-      confirmedUin=await waitForIdentity(self);
+      // QR login can legitimately take the full QR lifetime. The session's uin
+      // is populated by the native login event; five seconds was a startup race.
+      confirmedUin=await waitForIdentity(self,{timeoutMs:180000});
       if (shuttingDown || current==='offline') return;
       emit('diagnostic',{event:'identity_ready',...describeIdentity(self),elapsedMs:Date.now()-startedAt});
       emit('session',{uin:confirmedUin});

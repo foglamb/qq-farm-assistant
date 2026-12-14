@@ -1,0 +1,30 @@
+services:
+  pad-login:
+    build: .
+    container_name: qq-farm-pad-login
+    restart: unless-stopped
+    ports:
+      - "3009:8080"
+    environment:
+      PAD_TOKEN: "${PAD_TOKEN:?Set PAD_TOKEN}"
+      PAD_SIGN_URL: "${PAD_SIGN_URL:-}"
+      PAD_SIGN_STYLE: "${PAD_SIGN_STYLE:-}"
+      PAD_LOCAL_XWID_URL: "${PAD_LOCAL_XWID_URL:-}"
+      PAD_SIGN_KEY: "${PAD_SIGN_KEY:-}"
+      PAD_PT_VERSION: "${PAD_PT_VERSION:-}"
+      PAD_QUA: "${PAD_QUA:-}"
+      PAD_CURRENT_VERSION: "${PAD_CURRENT_VERSION:-}"
+      PAD_SUB_APP_ID: "${PAD_SUB_APP_ID:-}"
+      PAD_APP_CLIENT_VERSION: "${PAD_APP_CLIENT_VERSION:-}"
+      PAD_SDK_BUILD_TIME: "${PAD_SDK_BUILD_TIME:-}"
+      PAD_SDK_VERSION: "${PAD_SDK_VERSION:-}"
+      PAD_MISC_BITMAP: "${PAD_MISC_BITMAP:-}"
+      PAD_SUB_SIG_MAP: "${PAD_SUB_SIG_MAP:-}"
+      PAD_MAIN_SIG_MAP: "${PAD_MAIN_SIG_MAP:-}"
+      FARM_APPID: "${FARM_APPID:-1112386029}"
+      FARM_AUTH_MODE: "${FARM_AUTH_MODE:-miniapp}"
+      PAD_DATA_DIR: /data
+    volumes:
+      - pad-login-data:/data
+volumes:
+  pad-login-data:

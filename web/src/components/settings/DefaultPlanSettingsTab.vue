@@ -98,6 +98,8 @@ function createStrategySettings() {
     plantDelaySeconds: 2,
     intervals: { farmMin: 2, farmMax: 5, helpMin: 30, helpMax: 35, stealMin: 25, stealMax: 30 },
     friendQuietHours: { enabled: false, start: '23:00', end: '07:00' },
+    friendStealQuietHours: { enabled: false, start: '23:00', end: '07:00' },
+    stealMatureDelayMinutes: 0,
   }
 }
 
@@ -161,6 +163,8 @@ function applyPlan(data: any) {
     plantDelaySeconds: config.plantDelaySeconds ?? 2,
     intervals: { ...createStrategySettings().intervals, ...(config.intervals || {}) },
     friendQuietHours: { ...createStrategySettings().friendQuietHours, ...(config.friendQuietHours || {}) },
+    friendStealQuietHours: { ...createStrategySettings().friendStealQuietHours, ...(config.friendStealQuietHours || {}) },
+    stealMatureDelayMinutes: config.stealMatureDelayMinutes ?? 0,
   }
   const automationDefaults = createAutomationSettings()
   automationSettings.value = {
@@ -219,6 +223,8 @@ function buildConfig() {
     plantDelaySeconds: strategySettings.value.plantDelaySeconds,
     intervals: strategySettings.value.intervals,
     friendQuietHours: strategySettings.value.friendQuietHours,
+    friendStealQuietHours: strategySettings.value.friendStealQuietHours,
+    stealMatureDelayMinutes: strategySettings.value.stealMatureDelayMinutes,
     automation: automationSettings.value.automation,
     emailClaimHour: automationSettings.value.emailClaimHour,
     autoAcceptFriendMinLevel: automationSettings.value.autoAcceptFriendMinLevel,

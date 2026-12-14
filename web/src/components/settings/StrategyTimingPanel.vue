@@ -19,6 +19,12 @@ interface StrategyTimingSettings {
     start: string
     end: string
   }
+  friendStealQuietHours: {
+    enabled: boolean
+    start: string
+    end: string
+  }
+  stealMatureDelayMinutes: number
 }
 
 const settings = defineModel<StrategyTimingSettings>('settings', { required: true })
@@ -93,6 +99,29 @@ const settings = defineModel<StrategyTimingSettings>('settings', { required: tru
       </div>
     </div>
 
+    <div class="flex flex-wrap items-center gap-4 border-t pt-3 dark:border-gray-700">
+      <BaseSwitch
+        v-model="settings.friendStealQuietHours.enabled"
+        label="启用偷菜静默时段"
+      />
+      <div class="flex items-center gap-2">
+        <input
+          v-model="settings.friendStealQuietHours.start"
+          type="time"
+          class="w-20 border border-gray-200 rounded bg-white px-2 py-1 text-xs dark:border-gray-600 dark:bg-gray-800 dark:text-white"
+          :disabled="!settings.friendStealQuietHours.enabled"
+        >
+        <span class="text-xs text-gray-500">-</span>
+        <input
+          v-model="settings.friendStealQuietHours.end"
+          type="time"
+          class="w-20 border border-gray-200 rounded bg-white px-2 py-1 text-xs dark:border-gray-600 dark:bg-gray-800 dark:text-white"
+          :disabled="!settings.friendStealQuietHours.enabled"
+        >
+      </div>
+      <span class="text-xs text-gray-500">只暂停偷菜，帮忙与捣乱照常</span>
+    </div>
+
     <div class="border-t pt-3 space-y-3 dark:border-gray-700">
       <h4 class="text-sm text-gray-700 font-medium dark:text-gray-300">
         种植与偷菜延迟设置
@@ -111,6 +140,12 @@ const settings = defineModel<StrategyTimingSettings>('settings', { required: tru
         <BaseInput
           v-model.number="settings.stealDelaySeconds"
           label="偷菜延迟 (秒)"
+          type="number"
+          min="0"
+        />
+        <BaseInput
+          v-model.number="settings.stealMatureDelayMinutes"
+          label="成熟后延迟 (分钟)"
           type="number"
           min="0"
         />

@@ -72,6 +72,24 @@ function harness(t, reconnect = {}, overrides = {}) {
   return { manager, workers, created, requests, accounts, scheduler, config };
 }
 
+test('worker ranch blacklist messages persist only valid IDs in the current account and ignore a replaced worker', async t => {
+  const h = harness(t); const saved = [];
+  t.mock.method(store, 'addRanchFriendToBlacklist', (id, gid) => { saved.push([id, gid]); return true; });
+  t.mock.method(store, 'addFriendToBlacklist', () => assert.fail('farm blacklist must be independent'));
+  const account = { id: 'ranch-A', userId: 1001, name: 'fixture', platform: 'qq', autoStart: true };
+  h.accounts.push(account);
+  assert.equal(await h.manager.startWorker(account), true);
+  const native = h.created[0];
+  for (const gid of ['12', 0, -1, 1.2, Number.MAX_SAFE_INTEGER + 1]) native.emit('message', { type: 'ranch_friend_blacklist_add', gid });
+  assert.deepEqual(saved, []);
+  native.emit('message', { type: 'ranch_friend_blacklist_add', gid: 12 });
+  assert.deepEqual(saved, [['ranch-A', 12]]);
+  assert.equal(native.messages.at(-1).type, 'config_sync');
+  h.workers[account.id] = { process: {} };
+  native.emit('message', { type: 'ranch_friend_blacklist_add', gid: 13 });
+  assert.deepEqual(saved, [['ranch-A', 12]]);
+});
+
 test('selected proxy reaches the worker and an unavailable proxy creates no direct worker', async (t) => {
   const h = harness(t, {}, { resolveAccountProxy: async account => {
     if (account.proxyProfileId !== 7) throw new Error('代理配置不可用');
@@ -132,9 +150,14 @@ test('native QQ reconnection refreshes its own credentials with WX reconnect dis
   assert.equal(h.created[0].messages[0].config.code, 'fixture_QQ_FRESH_CODE_12345671');
   h.created[0].emit('message', { type: 'ws_error', code: 400, message: 1004 });
   assert.equal(h.manager.getWorkerRuntime('qq-1').state, 'reconnecting');
+  assert.equal(h.manager.getWorkerRuntime('qq-1').credential.kind, 'code_rejected');
+  assert.equal(h.manager.getWorkerRuntime('qq-1').credential.status, 400);
+  assert(messages.some(message => message.includes('登录凭据被拒绝')));
   t.mock.timers.tick(60000); await setImmediate();
   assert.equal(refreshes, 2); assert.equal(yybCalls, 0); assert.equal(saved.length, 2);
   assert.equal(h.created[1].messages[0].config.code, 'fixture_QQ_FRESH_CODE_12345672');
+  h.created[1].emit('message', { type: 'status_sync', data: { connection: { connected: true }, status: {} } });
+  assert.equal(h.manager.getWorkerRuntime('qq-1').credential, null);
   assert(messages.some(message => message.includes('QQ 原生登录态重连')));
   assert(!messages.some(message => message.includes('应用宝')));
 });

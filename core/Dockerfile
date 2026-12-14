@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1
-
 # ===== Node 构建阶段（安装全量依赖 + 构建前端）=====
 FROM node:24-bookworm-slim AS builder
 
@@ -26,9 +24,7 @@ FROM golang:1.23-alpine AS yyb-builder
 
 WORKDIR /src
 
-# yyb-go 源码已预置到构建上下文根目录的 yyb-go/（服务器无法直连 github.com，故不走 git clone）。
-# 保留 ARG 声明以避免 docker-compose 传入 GITHUB_TOKEN 时构建报 "build-arg not defined"。
-ARG GITHUB_TOKEN=
+# yyb-go 源码已预置到构建上下文根目录的 yyb-go/，构建不读取 GitHub 凭据。
 COPY yyb-go /src
 
 # 纯 Go 实现（modernc sqlite，无需 CGO），静态编译；使用国内 goproxy 加速依赖拉取
@@ -38,6 +34,22 @@ RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/yyb-go .
 
 # 复制运行时需要的 resource 目录（avatars/qr/templates）
 RUN mkdir -p /out/resource && cp -r /src/resource/. /out/resource/
+
+# ===== AndroidPad 协议编译阶段 =====
+# Pad 协议与农场核心同属一个项目：这里直接由 .NET SDK 编译，
+# 不再依赖预先构建的 pad-login/PadLogin 二进制。
+FROM mcr.microsoft.com/dotnet/sdk:8.0 AS pad-builder
+
+WORKDIR /src/pad-login
+COPY pad-login/ ./
+RUN dotnet publish -c Release -o /out -r linux-x64 \
+    -p:PublishSingleFile=true -p:SelfContained=true \
+    -p:IncludeNativeLibrariesForSelfExtract=true \
+    -p:EnableCompressionInSingleFile=true
+
+# ===== 固定版本的 QQ/NapCat 文件源（不包含任何账号资料）=====
+# QQ + NapCat 4.18.42；由 GitHub Actions 校验归档后推入用户 GHCR。
+FROM ghcr.io/foglamb/qq-farm-assistant-runtime:4.18.42 AS qq-runtime
 
 # ===== 运行阶段 =====
 FROM node:24-bookworm-slim AS runner
@@ -51,12 +63,13 @@ ENV QQ_LOGIN_ENABLED=1 \
     QQ_LOGIN_RUNTIME_DIR=/opt/qq-login \
     QQ_LOGIN_EXECUTABLE=/opt/QQ/qq \
     QQ_LOGIN_ELECTRON=1 \
+    PAD_LOGIN_EXECUTABLE=/app/pad-login/PadLogin \
     LD_LIBRARY_PATH=/opt/QQ/resources/app/sharp-lib:/opt/QQ/resources/app:/opt/QQ
 
 ARG QQ_LOGIN_DEB_URL=
 ARG QQ_LOGIN_DEB_SHA256=
 ARG QQ_LOGIN_NAPCAT_URL=
-ARG QQ_LOGIN_NAPCAT_SHA256=6801f93e533846cea05f4f531874a0e84371ab2331c5585b57cd7e3b869cf96b
+ARG QQ_LOGIN_NAPCAT_SHA256=02e5ff0f79916c1e04c81c1b4590056406fb4293f1f1300c955e71fd08b2829d
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     tzdata tini ca-certificates curl unzip xvfb xauth x11-utils \
@@ -69,6 +82,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # 直接拷贝 builder 全量（含 node_modules），避免 pnpm symlink / 多阶段覆盖坑
 COPY --from=builder /app /app
+COPY --from=pad-builder /out/PadLogin /app/pad-login/PadLogin
+# Watch is the third scan channel: pure-Python, no signing service required.
+COPY vendor/watch-login /app/watch-login
+ENV WATCH_LOGIN_COMPONENT_DIR=/app/watch-login \
+    WATCH_LOGIN_PYTHON=python3
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && chmod 755 /app/pad-login/PadLogin \
+    && python3 -c "import sys; sys.path.insert(0, '/app/watch-login'); import pyqqv.wire"
+
+# 仅复制程序文件；NapCat ZIP 在安装时再次校验 SHA-256。
+COPY --from=qq-runtime /opt/QQ /opt/QQ
+COPY --from=qq-runtime /app/NapCat.Shell.zip /opt/qq-login/NapCat.Shell.zip
 
 # Install only program files into the image; login profiles are created per scan.
 RUN sh /app/core/qq-login/install-linux.sh && \

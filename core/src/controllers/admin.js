@@ -46,6 +46,7 @@ const { registerAdminCurrentUserRoutes } = require("./admin-current-user-routes"
 const { registerAdminYybRoutes } = require("./admin-yyb-routes");
 const { registerAdminQqLoginRoutes } = require("./admin-qq-login-routes");
 const { getQqLoginService } = require("../services/qq-login-service");
+const { createYybRuntime } = require("../services/yyb-runtime");
 const {
   registerAdminFarmOperationRoutes,
 } = require("./admin-farm-operation-routes");
@@ -94,7 +95,6 @@ const HTTP_CONNECTION_IDLE_TIMEOUT_MS = 30 * 1000;
 const HTTP_CLOSE_WAIT_SWEEP_MS = 5000;
 
 let app = null;
-let server = null;
 let provider = null;
 let io = null;
 let realtime = null;
@@ -142,7 +142,14 @@ function configureCorsMiddleware(expressApp) {
 
 function configureStaticAssets(expressApp, webDist) {
   if (!fs.existsSync(path.join(webDist, 'index.html'))) throw new Error('前端构建缺失，请先执行 pnpm -C web build');
-  expressApp.use(express.static(webDist));
+  expressApp.use(express.static(webDist, {
+    etag: false,
+    lastModified: false,
+    setHeaders(res, filename) {
+      res.set('Cache-Control', /(?:index\.html|version\.json)$/.test(filename)
+        ? 'no-store' : filename.includes(`${path.sep}assets${path.sep}`) ? 'public, max-age=31536000, immutable' : 'no-cache');
+    },
+  }));
 }
 
 function registerAuthGate(expressApp, requireAdminToken) {
@@ -192,13 +199,13 @@ function registerRequestTimeoutGuard(expressApp) {
 
 function registerSpaFallback(expressApp, webDist) {
   expressApp.get("*", (req, res) => {
-    if (req.path.startsWith("/api") || req.path.startsWith("/game-config")) {
+    if (req.path.startsWith("/api") || req.path.startsWith("/game-config") || req.path.startsWith('/assets/') || req.path === '/version.json') {
       return res.status(404).json({
         ok: false,
         error: "Not Found",
       });
     }
-    return res.sendFile(path.join(webDist, "index.html"));
+    return res.sendFile(path.join(webDist, "index.html"), { etag: false, lastModified: false, headers: { 'Cache-Control': 'no-store' } });
   });
 }
 
@@ -333,7 +340,7 @@ function startAdminServer(dataProvider) {
         }
       }
     }
-  } catch (e) { /* ignore */ }
+  } catch { /* ignore */ }
 
   app.get("/api/game-asset", async (req, res) => {
     const seedId = Number(req.query.seedId || 0);
@@ -511,9 +518,11 @@ function startAdminServer(dataProvider) {
     userStore,
     store,
   });
+  const yybRuntime = createYybRuntime();
   const yybRoutes = registerAdminYybRoutes({
     app,
     requireAdminToken,
+    yybRuntime,
     sendProviderError,
     getAccountsForUser,
     canAccessAccount,
@@ -523,6 +532,9 @@ function startAdminServer(dataProvider) {
       await Promise.all([provider.reloadProxyProfile(profileId), qqLogin.invalidateProxyProfile(profileId)]);
     },
   });
+  void yybRuntime.restore().catch(error => adminLogger.warn('YYB 自动恢复失败', { error: error.message }));
+  const stopYybRuntime = () => { void yybRuntime.close(); };
+  process.once('exit', stopYybRuntime);
   const qqLogin = getQqLoginService();
   qqLogin.start();
   registerAdminQqLoginRoutes({ app, requireAdminToken, qqLogin, provider, addOrUpdateAccount, userStore });
@@ -530,6 +542,7 @@ function startAdminServer(dataProvider) {
   process.once('exit', stopQqLogin);
   for (const signal of ['SIGINT', 'SIGTERM']) {
     process.once(signal, () => {
+      stopYybRuntime();
       stopQqLogin();
       setTimeout(() => process.exit(0), 1800).unref();
     });

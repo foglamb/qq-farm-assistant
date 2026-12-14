@@ -218,6 +218,13 @@ const DEFAULT_QUIET_HOURS = {
     end: '07:30'
 };
 
+/** 默认偷菜静默时段：独立于总静默时段，只暂停偷菜，帮忙与捣乱照常 */
+const DEFAULT_STEAL_QUIET_HOURS = {
+    enabled: false,
+    start: '23:00',
+    end: '07:00'
+};
+
 /** 默认植物黑名单（一些特殊/活动作物ID） */
 const DEFAULT_PLANT_BLACKLIST = [20002, 26739, 20059, 20065, 20064, 20060, 20061];
 
@@ -234,8 +241,11 @@ const DEFAULT_ACCOUNT_CONFIG = {
     friendBadRetryDate: '',
     intervals: DEFAULT_INTERVALS,
     friendQuietHours: DEFAULT_QUIET_HOURS,
+    friendStealQuietHours: DEFAULT_STEAL_QUIET_HOURS,
+    stealMatureDelayMinutes: 0,
     knownFriendGids: [],
     friendBlacklist: [],
+    ranchFriendBlacklist: [],
     plantBlacklist: DEFAULT_PLANT_BLACKLIST,
     emailClaimHour: 10,
     stealDelaySeconds: 1,
@@ -454,8 +464,11 @@ function cloneAccountConfig(config = DEFAULT_ACCOUNT_CONFIG) {
         },
         intervals: { ...config.intervals || DEFAULT_ACCOUNT_CONFIG.intervals },
         friendQuietHours: { ...config.friendQuietHours || DEFAULT_ACCOUNT_CONFIG.friendQuietHours },
+        friendStealQuietHours: { ...config.friendStealQuietHours || DEFAULT_ACCOUNT_CONFIG.friendStealQuietHours },
+        stealMatureDelayMinutes: Math.max(0, Math.min(1440, Number(config.stealMatureDelayMinutes) || 0)),
         knownFriendGids,
         friendBlacklist: normalizeFriendBlacklist(config.friendBlacklist),
+        ranchFriendBlacklist: normalizeRanchFriendBlacklist(config.ranchFriendBlacklist),
         plantingStrategy: ALLOWED_PLANTING_STRATEGIES.includes(String(config.plantingStrategy || ''))
             ? String(config.plantingStrategy) : DEFAULT_ACCOUNT_CONFIG.plantingStrategy,
         preferredSeedId: Math.max(0, Number.parseInt(config.preferredSeedId, 10) || 0),
@@ -501,6 +514,7 @@ let accountDefaults = (() => {
     cfg.automation = { ...DEFAULT_ACCOUNT_CONFIG.automation };
     cfg.intervals = { ...DEFAULT_ACCOUNT_CONFIG.intervals };
     cfg.friendQuietHours = { ...DEFAULT_ACCOUNT_CONFIG.friendQuietHours };
+    cfg.friendStealQuietHours = { ...DEFAULT_ACCOUNT_CONFIG.friendStealQuietHours };
     cfg.knownFriendGids = [];
     cfg.automation.fertilizer_land_types = [...DEFAULT_FERTILIZER_LAND_TYPES];
     return cfg;
@@ -517,7 +531,8 @@ const globalConfig = {
     announcementReadRecords: {},
     systemConfig: null,
     loginLinks: null,
-    userDeviceProtocols: {}
+    userDeviceProtocols: {},
+    qqLoginSign: null
 };
 
 function normalizeAccountConfig(raw, defaults = accountDefaults) {
@@ -592,7 +607,20 @@ function normalizeAccountConfig(raw, defaults = accountDefaults) {
         };
     }
 
+    // 偷菜独立静默时段：只暂停偷菜，不影响帮忙与捣乱
+    if (input.friendStealQuietHours && typeof input.friendStealQuietHours === 'object') {
+        const prev = cfg.friendStealQuietHours || {};
+        cfg.friendStealQuietHours = {
+            enabled: input.friendStealQuietHours.enabled !== undefined
+                ? !!input.friendStealQuietHours.enabled : !!prev.enabled,
+            start: normalizeTimeString(input.friendStealQuietHours.start, prev.start || '23:00'),
+            end: normalizeTimeString(input.friendStealQuietHours.end, prev.end || '07:00')
+        };
+    }
+    cfg.stealMatureDelayMinutes = Math.max(0, Math.min(1440, Number(input.stealMatureDelayMinutes ?? cfg.stealMatureDelayMinutes) || 0));
+
     // 黑名单
+    if (input.ranchFriendBlacklist !== undefined) cfg.ranchFriendBlacklist = normalizeRanchFriendBlacklist(input.ranchFriendBlacklist);
     if (Array.isArray(input.friendBlacklist)) {
         cfg.friendBlacklist = normalizeFriendBlacklist(input.friendBlacklist);
     }
@@ -688,6 +716,8 @@ function pickDefaultPlanConfig(raw) {
         prioritize2x2Crops: cfg.prioritize2x2Crops === true,
         intervals: { ...cfg.intervals },
         friendQuietHours: { ...cfg.friendQuietHours },
+        friendStealQuietHours: { ...cfg.friendStealQuietHours },
+        stealMatureDelayMinutes: cfg.stealMatureDelayMinutes,
         emailClaimHour: cfg.emailClaimHour,
         stealDelaySeconds: cfg.stealDelaySeconds,
         plantOrderRandom: cfg.plantOrderRandom,
@@ -837,6 +867,11 @@ function loadGlobalConfig() {
             };
         }
 
+        // QQ 登录签名服务（可在后台自定义，支持自有本地签名）
+        if (data.qqLoginSign && typeof data.qqLoginSign === 'object') {
+            globalConfig.qqLoginSign = normalizeQqLoginSign(data.qqLoginSign);
+        }
+
         // 用户设备协议
         if (data.userDeviceProtocols && typeof data.userDeviceProtocols === 'object') {
             globalConfig.userDeviceProtocols = {};
@@ -931,8 +966,11 @@ function getConfigSnapshot(accountId) {
         friendBadRetryDate: String(cfg.friendBadRetryDate || ''),
         intervals: { ...cfg.intervals },
         friendQuietHours: { ...cfg.friendQuietHours },
+        friendStealQuietHours: { ...cfg.friendStealQuietHours },
+        stealMatureDelayMinutes: Math.max(0, Math.min(1440, Number(cfg.stealMatureDelayMinutes) || 0)),
         knownFriendGids: [...cfg.knownFriendGids || []],
         friendBlacklist: [...cfg.friendBlacklist || []],
+        ranchFriendBlacklist: [...cfg.ranchFriendBlacklist || []],
         plantBlacklist: [...cfg.plantBlacklist || []],
         emailClaimHour: cfg.emailClaimHour,
         stealDelaySeconds: normalizeActionDelay(cfg.stealDelaySeconds, 1),
@@ -1015,6 +1053,19 @@ function applyConfigSnapshot(patch = {}, opts = {}) {
             end: normalizeTimeString(patch.friendQuietHours.end, prev.end || '07:00')
         };
     }
+    if (patch.friendStealQuietHours && typeof patch.friendStealQuietHours === 'object') {
+        const prev = cfg.friendStealQuietHours || {};
+        cfg.friendStealQuietHours = {
+            enabled: patch.friendStealQuietHours.enabled !== undefined
+                ? !!patch.friendStealQuietHours.enabled : !!prev.enabled,
+            start: normalizeTimeString(patch.friendStealQuietHours.start, prev.start || '23:00'),
+            end: normalizeTimeString(patch.friendStealQuietHours.end, prev.end || '07:00')
+        };
+    }
+    if (patch.stealMatureDelayMinutes !== undefined && patch.stealMatureDelayMinutes !== null) {
+        cfg.stealMatureDelayMinutes = Math.max(0, Math.min(1440, Number(patch.stealMatureDelayMinutes) || 0));
+    }
+    if (patch.ranchFriendBlacklist !== undefined) cfg.ranchFriendBlacklist = normalizeRanchFriendBlacklist(patch.ranchFriendBlacklist);
     if (Array.isArray(patch.friendBlacklist)) {
         cfg.friendBlacklist = normalizeFriendBlacklist(patch.friendBlacklist);
     }
@@ -1150,6 +1201,14 @@ function getFriendQuietHours(accountId) {
     return { ...getAccountConfigSnapshot(accountId).friendQuietHours };
 }
 
+function getFriendStealQuietHours(accountId) {
+    return { ...getAccountConfigSnapshot(accountId).friendStealQuietHours };
+}
+
+function getStealMatureDelayMinutes(accountId) {
+    return Math.max(0, Math.min(1440, Number(getAccountConfigSnapshot(accountId).stealMatureDelayMinutes) || 0));
+}
+
 function getKnownFriendGids(accountId) {
     const cfg = getAccountConfigSnapshot(accountId);
     const gids = cfg.knownFriendGids || [];
@@ -1169,6 +1228,23 @@ function setKnownFriendGids(accountId, gids) {
     return [...normalized];
 }
 
+function normalizeRanchFriendBlacklist(raw = []) {
+    if (!Array.isArray(raw) || raw.length > 10000 || raw.some(gid => !Number.isSafeInteger(gid) || gid <= 0))
+        throw Object.assign(new Error('牧场黑名单 GID 必须为正整数列表'), { code: 'INVALID_CONFIG' });
+    return [...new Set(raw)];
+}
+function getRanchFriendBlacklist(accountId) {
+    return [...getAccountConfigSnapshot(accountId).ranchFriendBlacklist];
+}
+function setRanchFriendBlacklist(accountId, list) {
+    return applyConfigSnapshot({ ranchFriendBlacklist: normalizeRanchFriendBlacklist(list) }, { accountId }).ranchFriendBlacklist;
+}
+function addRanchFriendToBlacklist(accountId, gid) {
+    const list = getRanchFriendBlacklist(accountId);
+    if (list.includes(gid)) return false;
+    setRanchFriendBlacklist(accountId, [...list, gid]);
+    return true;
+}
 function normalizeFriendBlacklist(raw) {
     if (!Array.isArray(raw))
         return [];
@@ -1433,6 +1509,7 @@ function addOrUpdateAccount(account) {
     for (const field of ['autoStart', 'qqAutoReconnect']) {
         if (Object.hasOwn(account, field) && typeof account[field] !== 'boolean') throw Object.assign(new Error(`${field} 必须是布尔值`), { status: 400 });
     }
+    if (Object.hasOwn(account, 'qqLoginProtocol') && !['pad', 'napcat', 'watch'].includes(account.qqLoginProtocol)) throw Object.assign(new Error('qqLoginProtocol 必须是 pad、napcat 或 watch'), { status: 400 });
     const data = getAccounts();
     const previous = account.id ? data.accounts.find(item => item.id === account.id) : null;
     if (account.id) {
@@ -1505,6 +1582,7 @@ function addOrUpdateAccount(account) {
             userId: assertUserId(account.userId),
             yybOpenid: account.yybOpenid ? String(account.yybOpenid) : '',
             qqLoginProfile: account.qqLoginProfile || '',
+            qqLoginProtocol: ['pad', 'watch'].includes(account.qqLoginProtocol) ? account.qqLoginProtocol : 'napcat',
             qqAutoReconnect: account.qqAutoReconnect !== false,
             autoStart: account.autoStart !== false,
             createdAt: Date.now(),
@@ -1753,10 +1831,80 @@ function setUserWxConfig(config, userId) {
     return getUserWxConfig(userId);
 }
 
+// ==================== QQ 登录签名服务 ====================
+
+const DEFAULT_QQ_LOGIN_SIGN = {
+    signUrl: '',
+    xwidUrl: '',
+    signStyle: 'remix',
+    ptVersion: '',
+    qua: '',
+    currentVersion: '',
+    subAppId: '',
+    appClientVersion: '',
+    sdkBuildTime: '',
+    sdkVersion: '',
+    miscBitmap: '',
+    subSigMap: '',
+    mainSigMap: ''
+};
+
+// 9.3.75 is the only supported AndroidPad protocol version. These values match
+// the local unidbg signer (QUA versionCode 16580) and are the deployment default.
+const QQ_LOGIN_SIGN_9375 = {
+    signStyle: 'remix',
+    ptVersion: '9.3.75',
+    qua: 'V1_AND_SQ_9.3.75_16580_YYB_D',
+    currentVersion: '9.3.75.16580',
+    subAppId: '537393150',
+    appClientVersion: '0',
+    sdkBuildTime: '1784552169',
+    sdkVersion: '6.0.0.2591',
+    miscBitmap: '150470524',
+    subSigMap: '66560',
+    mainSigMap: '16724722'
+};
+
+function normalizeQqLoginSign(value) {
+    const source = value && typeof value === 'object' ? value : {};
+    const text = (input, fallback = '') => {
+        const raw = String(input ?? '').trim();
+        if (!raw) return fallback;
+        return raw.slice(0, 2048);
+    };
+    const signUrl = text(source.signUrl);
+    if (signUrl && !/^https?:\/\//i.test(signUrl)) {
+        const error = new Error('签名服务地址必须以 http:// 或 https:// 开头');
+        error.code = 'INVALID_SIGN_URL';
+        throw error;
+    }
+    const xwidUrl = text(source.xwidUrl);
+    if (xwidUrl && !/^https?:\/\//i.test(xwidUrl)) {
+        const error = new Error('XWID 签名地址必须以 http:// 或 https:// 开头');
+        error.code = 'INVALID_XWID_URL';
+        throw error;
+    }
+    const next = { ...DEFAULT_QQ_LOGIN_SIGN, ...QQ_LOGIN_SIGN_9375 };
+    for (const key of Object.keys(DEFAULT_QQ_LOGIN_SIGN)) {
+        if (key === 'signUrl') next.signUrl = signUrl.replace(/\/+$/, '');
+        else if (key === 'xwidUrl') next.xwidUrl = xwidUrl.replace(/\/+$/, '');
+        else next[key] = text(source[key], next[key]);
+    }
+    return next;
+}
+
+function getQqLoginSign() {
+    return normalizeQqLoginSign(globalConfig.qqLoginSign || DEFAULT_QQ_LOGIN_SIGN);
+}
+function setQqLoginSign(value) {
+    const next = normalizeQqLoginSign(value);
+    saveGlobalConfig({ qqLoginSign: next });
+    return getQqLoginSign();
+}
+
 // ==================== 设备协议 ====================
 
-const DEFAULT_DEVICE_PROTOCOL = {
-    enabled: false,
+const DEFAULT_DEVICE_PROTOCOL = {    enabled: false,
     userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36 MicroMessenger/7.0.20.1781(0x6700143B) NetType/WIFI MiniProgramEnv/Windows WindowsWechat/WMPF WindowsWechat(0x63090a13)',
     deviceModel: 'iPhone 15 Pro Max',
     deviceBrand: 'Apple',
@@ -1804,6 +1952,9 @@ module.exports = {
     getConfigSnapshot,
     applyConfigSnapshot,
     getAutomation,
+    getRanchFriendBlacklist,
+    setRanchFriendBlacklist,
+    addRanchFriendToBlacklist,
     getFertilizerConfigRevision,
     setAutomation,
     getAutoCodeRefresh,
@@ -1818,6 +1969,8 @@ module.exports = {
     getBagPriorityLandTypes,
     getIntervals,
     getFriendQuietHours,
+    getFriendStealQuietHours,
+    getStealMatureDelayMinutes,
     getKnownFriendGids,
     setKnownFriendGids,
     getFriendBlacklist,
@@ -1873,6 +2026,8 @@ module.exports = {
     getUserDeviceProtocol,
     setUserDeviceProtocol,
     deleteUserDeviceProtocol,
+    getQqLoginSign,
+    setQqLoginSign,
     readFriendDogInfoCache,
     writeFriendDogInfoCache,
     readFriendListCache,

@@ -56,6 +56,8 @@ export function useStrategySettings({
     plantDelaySeconds: 0,
     intervals: { farmMin: 2, farmMax: 5, helpMin: 10, helpMax: 15, stealMin: 10, stealMax: 15 },
     friendQuietHours: { enabled: false, start: '23:00', end: '07:00' },
+    friendStealQuietHours: { enabled: false, start: '23:00', end: '07:00' },
+    stealMatureDelayMinutes: 0,
   })
 
   const plantingStrategyOptions = [
@@ -445,6 +447,8 @@ export function useStrategySettings({
         plantDelaySeconds: settings.value.plantDelaySeconds ?? 0,
         intervals: settings.value.intervals,
         friendQuietHours: settings.value.friendQuietHours,
+        friendStealQuietHours: settings.value.friendStealQuietHours,
+        stealMatureDelayMinutes: settings.value.stealMatureDelayMinutes ?? 0,
       }))
     }
   }

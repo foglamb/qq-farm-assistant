@@ -3,10 +3,13 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { getDataDir, getProgramRoot } = require('../config/runtime-paths');
+const { credentialMetadata } = require('./code-lifecycle');
+const { padLaunch } = require('./pad-login-launch');
+const { watchLaunch } = require('./watch-login-launch');
 
 const PREFIX = Buffer.from('QQFARM_LOGIN:');
 const MAX_LINE = 3 * 1024 * 1024;
-const PHASES = new Set(['starting', 'waiting_scan', 'scanned', 'initializing', 'requesting', 'success', 'login_failed', 'expired', 'offline', 'error']);
+const PHASES = new Set(['starting', 'waiting_scan', 'scanned', 'initializing', 'requesting', 'success', 'login_failed', 'expired', 'offline', 'error', 'needs_captcha', 'needs_device_verify', 'needs_sms', 'verifying', 'online', 'needs_password']);
 const validCode = value => typeof value === 'string' && /^[\w.~+/=%-]{8,2048}$/.test(value) && !/^[-+]?\d+$/.test(value);
 
 class QqScanError extends Error {
@@ -21,7 +24,7 @@ function nativeLaunch(environment = process.env) {
   if (![host, path.join(runtime, 'wrapper.node'), path.join(runtime, 'napcat', 'napcat.mjs'), executable].every(file => fs.existsSync(file))) {
     throw new QqScanError('QQ 扫码组件未安装，请使用包含扫码组件的完整部署包', 503, 'configuration');
   }
-  return { component, runtime, host, executable, electron: environment.QQ_LOGIN_ELECTRON === '1' };
+  return { protocol: 'napcat', component, runtime, host, executable, electron: environment.QQ_LOGIN_ELECTRON === '1' };
 }
 
 function helperEnvironment(sessionDir, launch, environment = process.env) {
@@ -30,6 +33,20 @@ function helperEnvironment(sessionDir, launch, environment = process.env) {
     if (key.startsWith('NAPCAT_') || ['NODE_OPTIONS', 'NODE_PATH', 'ELECTRON_RUN_AS_NODE'].includes(key)) delete env[key];
   }
   Object.assign(env, { FARM_QQ_RUNTIME: launch.runtime, FARM_QQ_SESSION_DIR: sessionDir, FARM_QQ_HOST: launch.host });
+  // Admin-editable signing service overrides the deployment defaults so a
+  // self-hosted signer (for example 9.3.75) can be selected without a rebuild.
+  if (launch.protocol === 'pad') {
+    let sign = null;
+    try { sign = require('../models/store').getQqLoginSign(); } catch { /* keep deployment defaults */ }
+    const mappings = sign && [
+      ['PAD_SIGN_URL', sign.signUrl], ['PAD_LOCAL_XWID_URL', sign.xwidUrl], ['PAD_SIGN_STYLE', sign.signStyle],
+      ['PAD_PT_VERSION', sign.ptVersion], ['PAD_QUA', sign.qua], ['PAD_CURRENT_VERSION', sign.currentVersion],
+      ['PAD_SUB_APP_ID', sign.subAppId], ['PAD_APP_CLIENT_VERSION', sign.appClientVersion],
+      ['PAD_SDK_BUILD_TIME', sign.sdkBuildTime], ['PAD_SDK_VERSION', sign.sdkVersion],
+      ['PAD_MISC_BITMAP', sign.miscBitmap], ['PAD_SUB_SIG_MAP', sign.subSigMap], ['PAD_MAIN_SIG_MAP', sign.mainSigMap],
+    ];
+    for (const [key, value] of mappings || []) if (value) env[key] = value;
+  }
   const proxy = environment.QQ_LOGIN_SOCKS_PROXY || '';
   if (proxy) {
     let url;
@@ -58,8 +75,15 @@ class QqLoginService {
     this.environment = options.environment || process.env;
     this.spawn = options.spawn || spawn;
     this.getLaunch = options.getLaunch || (() => nativeLaunch(this.environment));
+    this.getPadLaunch = options.getPadLaunch || (() => padLaunch(this.environment));
+    this.getWatchLaunch = options.getWatchLaunch || (() => watchLaunch(this.environment));
+    this.defaultProtocol = options.defaultProtocol || this.environment.QQ_LOGIN_PROTOCOL || 'napcat';
     this.dataDir = options.dataDir || path.join(getDataDir(), 'qq-login');
     this.maxSessions = Number(options.maxSessions ?? this.environment.QQ_LOGIN_MAX_SESSIONS ?? 3);
+    // Resident mode remains the upstream default. On-demand mode retains only
+    // the durable profile and stops QQ/NapCat after every successful refresh.
+    this.resident = options.resident ?? (this.environment.QQ_LOGIN_RESIDENT !== '0');
+    this.codeMetadataByAccount = new Map();
     if (!Number.isSafeInteger(this.maxSessions) || this.maxSessions < 1) throw new QqScanError('QQ_LOGIN_MAX_SESSIONS 必须为正整数', 503, 'configuration');
     this.ttlMs = options.ttlMs || 5 * 60 * 1000;
     this.now = options.now || Date.now;
@@ -77,26 +101,35 @@ class QqLoginService {
       this.timer = setInterval(() => this.sweep(), 10000);
       this.timer.unref?.();
     }
-    if (!this.warm) {
+    if (!this.warm && this.resident) {
       try { this.warm = this.launch(); this.prewarmError = ''; }
       catch (error) { this.prewarmError = error instanceof QqScanError ? error.message : 'QQ 扫码组件暂时不可用'; }
     }
   }
 
+  resolveLaunch(options = {}) {
+    const protocol = options.protocol || options.qqLoginProtocol || this.defaultProtocol;
+    if (protocol === 'pad') return this.getPadLaunch();
+    if (protocol === 'watch') return this.getWatchLaunch();
+    if (protocol === 'napcat') return { protocol: 'napcat', ...this.getLaunch() };
+    throw new QqScanError('QQ 登录协议无效，请选择 AndroidPad、NapCat 或手表协议', 400, 'configuration');
+  }
+
   status({ owner, admin = false } = {}) {
     const enabled = !this.closed && this.environment.QQ_LOGIN_ENABLED !== '0';
     let installed = false; let error = '';
-    try { this.getLaunch(); installed = true; }
+    try { this.resolveLaunch(); installed = true; }
     catch (cause) { error = cause instanceof QqScanError ? cause.message : 'QQ 扫码组件暂时不可用'; }
     const activeSessions = [...this.sessions.values()].filter(item => !item.accountKey && (admin || item.owner === owner)).length;
     const userId = Number(owner?.split(':')[0]);
     const residentAccounts = [...this.accountSessions.values()].filter(item => !item.disposed && !item.exited && (admin || item.accountUserId === userId)).length;
     return { enabled, installed, available: enabled && installed, running: activeSessions > 0 || residentAccounts > 0 || (admin && !!this.warm),
-      activeSessions, residentAccounts, error: error || this.prewarmError, lastRecovery: admin ? this.lastRecovery : null };
+      activeSessions, residentAccounts, protocol: this.defaultProtocol, error: error || this.prewarmError, lastRecovery: admin ? this.lastRecovery : null };
   }
 
   launch(options = {}) {
-    const launch = this.getLaunch();
+    const launch = this.resolveLaunch(options);
+    if (launch.protocol === 'pad' && options.nativeProxyURL) throw new QqScanError('AndroidPad 当前使用直连，请先关闭 NapCat 代理设置', 400, 'configuration');
     // The native client writes directly to its own persistent profile. Never
     // copy a live QQ database or change its working directory after login.
     const profileId = options.profileDirectory ? path.basename(options.profileDirectory) : crypto.randomUUID();
@@ -105,14 +138,22 @@ class QqLoginService {
     if (this.activeProfiles.has(profileId)) throw new QqScanError('该账号 QQ 进程正在停止，请稍后重试', 429);
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
     if (fs.lstatSync(directory).isSymbolicLink()) throw new QqScanError('QQ 登录资料目录无效', 503, 'configuration');
+    const { password: startPassword, ...sessionOptions } = options;
+    if (launch.protocol === 'pad' && !options.restoreUin && !startPassword)
+      throw new QqScanError('AndroidPad 使用账号密码登录；多账号扫码请使用 NapCat', 400, 'pad_qr_blocked');
     const item = { id: crypto.randomUUID(), owner: null, directory, phase: 'starting', message: '正在生成 QQ 二维码',
       image: '', code: '', canRequest: false, version: 0, createdAt: this.now(), expiresAt: this.now() + this.ttlMs, disposed: false,
-      abortController: new AbortController(), ...options, profileId, retainDirectory: !!options.profileDirectory };
+      abortController: new AbortController(), ...sessionOptions, protocol: launch.protocol, profileId, retainDirectory: !!options.profileDirectory };
     try {
       if (options.userId) fs.writeFileSync(path.join(directory, 'owner.json'), JSON.stringify({ userId: options.userId, targetUserId: options.targetUserId ?? null }), { mode: 0o600 });
-      const args = launch.electron ? ['--no-sandbox'] : [launch.host, launch.runtime, directory];
+      const args = launch.protocol === 'pad'
+        ? [...launch.argsPrefix, '--json-lines', directory]
+        : launch.protocol === 'watch'
+          ? [launch.host, directory]
+          : launch.electron ? ['--no-sandbox'] : [launch.host, launch.runtime, directory];
       const environment = options.nativeProxyURL !== undefined ? { ...this.environment, QQ_LOGIN_SOCKS_PROXY: options.nativeProxyURL } : this.environment;
       const env = helperEnvironment(directory, launch, environment);
+      if (launch.protocol === 'pad') env.PAD_DEVICE_PROFILE = this.environment.PAD_DEVICE_PROFILE || path.join(this.dataDir, 'pad-device.json');
       if (options.restoreUin) env.FARM_QQ_RESTORE_UIN = String(options.restoreUin);
       else delete env.FARM_QQ_RESTORE_UIN;
       item.child = this.spawn(launch.executable, args, { cwd: directory, env,
@@ -138,6 +179,14 @@ class QqLoginService {
         if (pending.length > MAX_LINE) { pending = Buffer.alloc(0); dropping = true; }
       });
       item.child.stdin.on('error', () => {});
+      if (launch.protocol === 'pad') {
+        const mode = options.restoreUin ? 'restore' : startPassword ? 'password' : 'qr';
+        item.child.stdin.write(`${JSON.stringify({ command: 'start', mode, uin: String(options.restoreUin || options.uin || ''), ...(startPassword ? { password: startPassword } : {}) })}\n`);
+      } else if (launch.protocol === 'watch') {
+        // The watch host can restore its durable ticket profile without a QR.
+        const mode = options.restoreUin ? 'restore' : 'qr';
+        item.child.stdin.write(`${JSON.stringify({ command: 'start', mode, uin: String(options.restoreUin || options.uin || '') })}\n`);
+      }
       item.child.on('error', () => this.fail(item, 'QQ 扫码组件无法启动，请检查部署文件'));
       const exited = () => {
         if (item.exited) return;
@@ -183,8 +232,11 @@ class QqLoginService {
         // A native result remains retrievable even if the helper later exits.
         if (item.code && !item.codeResolve && !item.accountKey) return;
         item.phase = value.phase; item.message = String(value.message || '').slice(0, 240); item.canRequest = value.canRequest === true;
+        item.verifyUrl = typeof value.verifyUrl === 'string' ? value.verifyUrl.slice(0, 4096) : '';
+        item.phone = typeof value.phone === 'string' ? value.phone.slice(0, 64) : '';
         if (['offline', 'waiting_scan', 'expired', 'login_failed'].includes(value.phase)) item.nativeOnline = false;
-        if (value.phase === 'success') item.nativeOnline = true;
+        if (value.phase === 'success' || value.phase === 'online') item.nativeOnline = true;
+        if (['needs_captcha', 'needs_device_verify', 'needs_sms', 'verifying'].includes(value.phase)) clearTimeout(item.startTimer);
         if (['error', 'offline', 'expired', 'login_failed'].includes(value.phase)) {
           clearTimeout(item.startTimer);
           item.image = '';
@@ -196,6 +248,14 @@ class QqLoginService {
           }
           if (!value.requestId || value.requestId === item.codeRequestId) item.codeReject?.(new QqScanError(item.message, 503, value.reason === 'busy' ? 'busy' : 'temporary'));
         }
+      } else if (kind === 'diagnostic' && value.event === 'napcat_recovery') {
+        const count = input => Number.isSafeInteger(input) && input >= 0 && input <= 10000 ? input : 0;
+        item.quickLogin = { requested: value.requested === true, historyCount: count(value.historyCount), matchedHistory: count(value.matchedHistory),
+          historyUinTypes: Array.isArray(value.historyUinTypes) ? value.historyUinTypes.filter(type => ['string', 'number', 'bigint', 'undefined'].includes(type)).slice(0, 4) : [] };
+      } else if (kind === 'diagnostic' && value.event === 'napcat_quick_result') {
+        const count = input => Number.isSafeInteger(input) && input >= 0 && input <= 10000 ? input : 0;
+        item.quickLogin = { ...(item.quickLogin || {}), result: typeof value.result === 'string' && /^\d{1,20}$/.test(value.result) ? value.result : '',
+          hasError: value.hasError === true, quickEnabled: count(value.quickEnabled) };
       } else if (kind === 'diagnostic' && ['identity_ready', 'identity_pending'].includes(value.event)) {
         if (['undefined', 'string', 'number', 'bigint', 'object', 'null', 'boolean'].includes(value.type)) {
           item.identityShape = { type: value.type, length: Number.isInteger(value.length) ? Math.max(0, Math.min(value.length, 100)) : 0 };
@@ -222,6 +282,8 @@ class QqLoginService {
         if (item.accountKey && !item.codeResolve && !item.restoring) return;
         clearTimeout(item.startTimer);
         item.code = value.code; item.image = ''; item.phase = 'success'; item.message = '已获取 Code';
+        item.codeIssuedAt = this.now();
+        item.codeExpiresAt = Number.isSafeInteger(value.expiresAt) && value.expiresAt > 0 ? value.expiresAt : null;
         item.nativeOnline = true;
         item.codeResolve?.(value.code);
       }
@@ -250,13 +312,16 @@ class QqLoginService {
     let item = this.warm;
     this.warm = null;
     const requestedProxy = options.nativeProxyURL ?? this.environment.QQ_LOGIN_SOCKS_PROXY ?? '';
+    const requestedProtocol = options.protocol || this.defaultProtocol;
+    if (item && item.protocol !== requestedProtocol) { this.dispose(item); item = null; }
     if (item && requestedProxy !== (this.environment.QQ_LOGIN_SOCKS_PROXY || '')) { this.dispose(item); item = null; }
     if (!item || ['error', 'expired', 'login_failed', 'offline'].includes(item.phase) || item.disposed
       || (item.qrExpiresAt && item.qrExpiresAt <= this.now())) {
       if (item) this.dispose(item);
       item = this.launch(options);
     }
-    Object.assign(item, options);
+    const { password: _password, ...sessionOptions } = options;
+    Object.assign(item, sessionOptions);
     item.owner = owner; item.userId = userId; item.expiresAt = this.now() + this.ttlMs;
     fs.writeFileSync(path.join(item.directory, 'owner.json'), JSON.stringify({ userId, targetUserId: options.targetUserId ?? null }), { mode: 0o600 });
     this.sessions.set(item.id, item);
@@ -272,6 +337,7 @@ class QqLoginService {
 
   snapshot(item) {
     return { sessionId: item.id, status: item.phase, message: item.message, image: item.image, code: item.code,
+      protocol: item.protocol, verifyUrl: item.verifyUrl || '', phone: item.phone || '',
       expiresAt: item.expiresAt, qrVersion: item.version };
   }
   get(owner, id) { return this.snapshot(this.owned(owner, id)); }
@@ -304,17 +370,44 @@ class QqLoginService {
     if (!item.accountKey) this.dispose(item);
   }
   cancel(owner, id) { this.releaseScan(this.owned(owner, id)); }
+  submitCaptcha(owner, id, ticket, randstr) {
+    const item = this.owned(owner, id);
+    if (item.protocol !== 'pad' || !item.child || item.disposed || item.stopping) throw new QqScanError('当前会话不能提交验证码', 409);
+    if (!ticket || !randstr) throw new QqScanError('请先完成腾讯滑块验证');
+    item.child.stdin.write(`${JSON.stringify({ command: 'submit_captcha', ticket, randstr })}\n`);
+    return true;
+  }
+  submitSms(owner, id, code) {
+    const item = this.owned(owner, id);
+    if (item.protocol !== 'pad' || !item.child || item.disposed || item.stopping) throw new QqScanError('当前会话不能提交短信码', 409);
+    if (!code) throw new QqScanError('请输入短信验证码');
+    item.child.stdin.write(`${JSON.stringify({ command: 'submit_sms', code })}\n`);
+    return true;
+  }
   sweep() {
     for (const item of this.sessions.values()) if (item.expiresAt <= this.now()) this.releaseScan(item);
     if (this.warm && this.warm.expiresAt <= this.now()) { this.dispose(this.warm); this.warm = null; }
   }
   stopChild(item) {
-    if (!item.child || item.stopping) return;
-    item.stopping = true;
-    try { item.child.stdin.end('{"command":"shutdown"}\n'); } catch { /* pipe already closed */ }
-    const timer = setTimeout(() => { try { item.child.kill(); } catch {} }, 1500);
-    timer.unref?.();
-    item.child.once('exit', () => clearTimeout(timer));
+    if (!item.child) return;
+    if (!item.stopping) {
+      item.stopping = true;
+      try { item.child.stdin.end('{"command":"shutdown"}\n'); } catch { /* pipe already closed */ }
+    }
+    // A native host blocked in a native call ignores both the shutdown command and
+    // SIGTERM; escalate so the profile is not held by an unreachable process.
+    clearTimeout(item.killTimer);
+    item.killTimer = setTimeout(() => {
+      if (item.child?.exitCode !== null) return;
+      try { item.child.kill('SIGTERM'); } catch {}
+      item.killTimer = setTimeout(() => {
+        if (item.child?.exitCode !== null) return;
+        try { item.child.kill('SIGKILL'); } catch {}
+      }, 3000);
+      item.killTimer.unref?.();
+    }, 1500);
+    item.killTimer.unref?.();
+    item.child.once('exit', () => clearTimeout(item.killTimer));
   }
   cleanDirectory(directory) {
     if (path.resolve(path.dirname(directory)) !== path.resolve(this.dataDir, 'profiles') || !/^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(path.basename(directory))) return;
@@ -359,7 +452,10 @@ class QqLoginService {
     if (this.retiredUsers.has(userId) || this.suspendedUsers.has(userId)) throw new QqScanError('用户已停用', 403);
     if (!item.uin || item.identityChanged || item.nativePhase === 'offline') throw new QqScanError('QQ 登录态不可用，请重新扫码更新', 409);
     if (item.disposed || item.stopping || item.exited) throw new QqScanError('QQ 登录进程已结束，请重新扫码更新', 503, 'temporary');
-    if (!fs.existsSync(path.join(item.directory, 'qq-data'))) throw new QqScanError('QQ 未生成可恢复的登录态，请重新扫码更新', 409);
+    const hasRecoveryProfile = item.protocol === 'watch'
+      ? fs.existsSync(path.join(item.directory, 'watch-session.json'))
+      : fs.existsSync(path.join(item.directory, 'qq-data'));
+    if (!hasRecoveryProfile) throw new QqScanError('QQ 未生成可恢复的登录态，请重新扫码更新', 409);
     const identityFile = path.join(item.directory, 'identity.json');
     fs.writeFileSync(identityFile, JSON.stringify({ userId, uin: item.uin }), { mode: 0o600 });
     item.retainDirectory = true;
@@ -381,16 +477,42 @@ class QqLoginService {
 
   sessionIdentity(account) {
     return JSON.stringify([account.userId, String(account.id), String(account.uin || account.qq), account.qqLoginProfile,
-      account.proxyMode || 'direct', account.proxyProfileId || null]);
+      account.qqLoginProtocol || 'napcat', account.proxyMode || 'direct', account.proxyProfileId || null]);
+  }
+
+  rememberCodeMetadata(item) {
+    if (!item.accountKey) return;
+    const metadata = credentialMetadata(item.codeIssuedAt, item.codeExpiresAt, this.now());
+    this.codeMetadataByAccount.set(item.accountKey, metadata);
+    // Metadata is diagnostic only. Never write the Code itself to this file.
+    try {
+      fs.writeFileSync(path.join(item.directory, 'code-meta.json'), JSON.stringify(metadata), { mode: 0o600 });
+    } catch (error) {
+      this.log('warn', 'Code 元数据保存失败，不影响本次取码', { error: error.message });
+    }
+  }
+
+  getCodeMetadata(account) {
+    if (!account.qqLoginProfile) return null;
+    const file = path.join(this.profilePath(account.qqLoginProfile), 'code-meta.json');
+    const cached = this.codeMetadataByAccount.get(this.accountKey(account));
+    if (cached && fs.existsSync(file)) return credentialMetadata(cached.issuedAt, cached.expiresAt, this.now());
+    try {
+      const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const metadata = credentialMetadata(saved.issuedAt, saved.expiresAt, this.now());
+      this.codeMetadataByAccount.set(this.accountKey(account), metadata);
+      return metadata;
+    } catch { return null; }
   }
 
   getAccountState(account) {
     const key = this.accountKey(account);
     const item = this.accountSessions.get(key);
-    if (!item || item.disposed || item.exited || item.sessionIdentity !== this.sessionIdentity(account)) return { state: 'stopped', connected: false };
+    const code = this.getCodeMetadata(account);
+    if (!item || item.disposed || item.exited || item.sessionIdentity !== this.sessionIdentity(account)) return { state: 'stopped', connected: false, lifecycle: this.resident ? 'resident' : 'on-demand', code };
     const connected = item.nativeOnline === true && !item.stopping && !item.identityChanged;
     const state = item.stopping ? 'stopping' : connected ? 'online' : ['waiting_scan', 'expired', 'login_failed'].includes(item.phase) ? 'needs_rescan' : item.phase === 'starting' ? 'starting' : 'offline';
-    return { state, connected };
+    return { state, connected, lifecycle: this.resident ? 'resident' : 'on-demand', code };
   }
 
   async retainAccountSession(item, account) {
@@ -416,11 +538,26 @@ class QqLoginService {
   async stopAccount(account) {
     const key = this.accountKey(account);
     this.accountGenerations.set(key, (this.accountGenerations.get(key) || 0) + 1);
-    const item = this.accountSessions.get(key);
-    if (item) { this.dispose(item); await this.shutdownForProfile(item); }
+    // A completed on-demand request removes the account session but can leave the
+    // native child tracked by its profile; that process must still be reclaimed.
+    const candidates = new Set([this.accountSessions.get(key), this.profileItem(account)]);
+    for (const item of candidates) {
+      if (!item || item.disposed) continue;
+      this.dispose(item);
+      await this.shutdownForProfile(item);
+    }
+  }
+  profileItem(account) {
+    if (!account?.qqLoginProfile) return null;
+    const profileId = String(account.qqLoginProfile);
+    const active = this.activeProfiles.get(profileId);
+    if (active) return active;
+    for (const item of this.trackedItems) if (item.profileId === profileId) return item;
+    return null;
   }
 
   async purgeAccount(account) {
+    this.codeMetadataByAccount.delete(this.accountKey(account));
     const profile = account.qqLoginProfile ? this.profilePath(account.qqLoginProfile) : null;
     const uin = String(account.uin || account.qq || '');
     const items = [...this.trackedItems].filter(item =>
@@ -543,7 +680,7 @@ class QqLoginService {
     const diagnostic = outcome => {
       this.lastRecovery = { outcome, source, nativePhase: item?.nativePhase || item?.phase || '', durationMs: Date.now() - startedAt, hasCode: !!item?.code,
         hasIdentity: !!item?.uin, identityType: item?.identityShape?.type || 'undefined',
-        identityLength: item?.identityShape?.length || 0,
+        identityLength: item?.identityShape?.length || 0, quickLogin: item?.quickLogin || null,
         matchesSaved: item?.uin ? item.uin === identity.uin && !item.identityChanged : null };
     };
     try {
@@ -567,7 +704,7 @@ class QqLoginService {
         if (this.retiredUsers.has(account.userId) || this.suspendedUsers.has(account.userId)) throw new QqScanError('用户已停用', 403);
         if (this.warm) { this.dispose(this.warm); this.warm = null; }
         item = this.launch({ ...setting, userId: account.userId, accountUserId: account.userId, accountKey: key,
-          targetAccountId: String(account.id), sessionIdentity, restoring: true,
+          targetAccountId: String(account.id), sessionIdentity, restoring: true, protocol: account.qqLoginProtocol || 'napcat',
           proxyURL, proxyBridge, nativeProxyURL: proxyBridge?.url || '', profileDirectory: directory, restoreUin: identity.uin });
         this.accountSessions.set(key, item);
         const deadline = Date.now() + 65000;
@@ -591,6 +728,13 @@ class QqLoginService {
       if (!fs.existsSync(path.join(directory, 'identity.json'))) throw new QqScanError('QQ 登录态已删除或替换，请重新扫码更新', 409, 'rescan');
       completed = true;
       diagnostic('success');
+      this.rememberCodeMetadata(item);
+      if (!this.resident) {
+        // Keep identity.json and qq-data for the next launch, but do not keep
+        // the native QQ/NapCat process resident while the farm is online.
+        this.dispose(item);
+        await this.shutdownForProfile(item);
+      }
       return code;
     } catch (error) {
       // An authorization error does not itself terminate an otherwise healthy
