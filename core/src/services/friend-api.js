@@ -777,24 +777,30 @@ function parseTimeToMinutes(timeStr) {
   return h * 60 + m;
 }
 
-/** Check if the current time falls within the friend quiet hours. */
-function inFriendQuietHours(now = new Date()) {
-  const { getFriendQuietHours } = require('../models/store');
-  const quietHours = getFriendQuietHours();
+/** Check whether a now time falls in a { enabled, start, end } HH:mm window. */
+function inQuietWindow(quietHours, now) {
   if (!quietHours || !quietHours.enabled) return false;
-
   const startMin = parseTimeToMinutes(quietHours.start);
   const endMin = parseTimeToMinutes(quietHours.end);
   if (startMin === null || endMin === null) return false;
 
   const currentMin = now.getHours() * 60 + now.getMinutes();
-
   if (startMin === endMin) return true; // All-day quiet
-  if (startMin < endMin) {
-    return currentMin >= startMin && currentMin < endMin;
-  }
+  if (startMin < endMin) return currentMin >= startMin && currentMin < endMin;
   // Crosses midnight (e.g. 23:00 - 03:00)
   return currentMin >= startMin || currentMin < endMin;
+}
+
+/** Check if the current time falls within the friend quiet hours. */
+function inFriendQuietHours(now = new Date()) {
+  const { getFriendQuietHours } = require('../models/store');
+  return inQuietWindow(getFriendQuietHours(), now);
+}
+
+/** 偷菜独立静默时段：只暂停偷菜，帮忙与捣乱照常。 */
+function inFriendStealQuietHours(now = new Date()) {
+  const { getFriendStealQuietHours } = require('../models/store');
+  return inQuietWindow(getFriendStealQuietHours(), now);
 }
 
 /** Clear all cooldown marks for invalid friend GIDs. */
@@ -805,7 +811,7 @@ function clearAllInvalidKnownFriendGidCooldown() {
 
 // ===== Exports =====
 module.exports = {
-  canScanFriend, hasDueFriendSummary,
+  canScanFriend, hasDueFriendSummary, inQuietWindow,
   QQ_FRIEND_LIST_BATCH_SIZE, fetchFriendsByGids, fetchAllFriendsForScene,
   getInvalidKnownFriendGidSet,
   DOG_NAMES,
@@ -827,6 +833,7 @@ module.exports = {
   removeKnownFriendGid,
   parseTimeToMinutes,
   inFriendQuietHours,
+  inFriendStealQuietHours,
   getAllFriends,
   getApplications,
   acceptFriends,

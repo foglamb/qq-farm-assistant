@@ -121,6 +121,8 @@ export interface SettingsState {
   autoAcceptFriendMinLevel: number
   intervals: IntervalsConfig
   friendQuietHours: FriendQuietHoursConfig
+  friendStealQuietHours: FriendQuietHoursConfig
+  stealMatureDelayMinutes: number
   automation: AutomationConfig
   autoCodeRefresh: AutoCodeRefreshConfig
   ui: UIConfig
@@ -183,6 +185,8 @@ export const useSettingStore = defineStore('setting', () => {
     autoAcceptFriendMinLevel: 0,
     intervals: {},
     friendQuietHours: { enabled: false, start: '23:00', end: '07:00' },
+    friendStealQuietHours: { enabled: false, start: '23:00', end: '07:00' },
+    stealMatureDelayMinutes: 0,
     automation: {},
     autoCodeRefresh: createDefaultAutoCodeRefresh(),
     ui: {},
@@ -220,6 +224,8 @@ export const useSettingStore = defineStore('setting', () => {
       autoAcceptFriendMinLevel: 0,
       intervals: {},
       friendQuietHours: { enabled: false, start: '23:00', end: '07:00' },
+      friendStealQuietHours: { enabled: false, start: '23:00', end: '07:00' },
+      stealMatureDelayMinutes: 0,
       automation: {},
       autoCodeRefresh: createDefaultAutoCodeRefresh(),
       ui: {},
@@ -259,6 +265,8 @@ export const useSettingStore = defineStore('setting', () => {
         settings.value.prioritize2x2Crops = d.prioritize2x2Crops === true
         settings.value.intervals = d.intervals || {}
         settings.value.friendQuietHours = d.friendQuietHours || { enabled: false, start: '23:00', end: '07:00' }
+        settings.value.friendStealQuietHours = d.friendStealQuietHours || { enabled: false, start: '23:00', end: '07:00' }
+        settings.value.stealMatureDelayMinutes = d.stealMatureDelayMinutes ?? 0
         settings.value.automation = d.automation || {}
         settings.value.autoCodeRefresh = {
           ...createDefaultAutoCodeRefresh(),
@@ -310,6 +318,8 @@ export const useSettingStore = defineStore('setting', () => {
         autoCodeRefresh: newSettings.autoCodeRefresh,
         intervals: newSettings.intervals,
         friendQuietHours: newSettings.friendQuietHours,
+        friendStealQuietHours: newSettings.friendStealQuietHours,
+        stealMatureDelayMinutes: newSettings.stealMatureDelayMinutes ?? 0,
         emailClaimHour: newSettings.emailClaimHour ?? settings.value.emailClaimHour,
         stealDelaySeconds: newSettings.stealDelaySeconds ?? 0,
         plantOrderRandom: newSettings.plantOrderRandom ?? false,

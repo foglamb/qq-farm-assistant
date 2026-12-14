@@ -7,6 +7,7 @@ const {
   getFriendBlacklist,
   getFriendBlacklistDetails,
   getStealDelaySeconds,
+  getStealMatureDelayMinutes,
   getAutoAcceptFriendMinLevel,
   getKnownFriendGids,
   applyConfigSnapshot,
@@ -16,7 +17,7 @@ const {
 } = require('../models/store');
 const { getUserState, isConnected, networkEvents, getGatewayLoad } = require('../utils/network');
 const { isGatewayHealthyForBusiness, isGatewayYieldError } = require('../utils/request-queue');
-const { toNum, log, logWarn, randomDelay, isTransientNetworkError } = require('../utils/utils');
+const { toNum, getServerTimeSec, log, logWarn, randomDelay, isTransientNetworkError } = require('../utils/utils');
 const {
   setOperationLimitsCallback,
   stopFarmCheckLoop,
@@ -29,6 +30,7 @@ const {
   getAllFriends,
   extractReplyFriends,
   inFriendQuietHours,
+  inFriendStealQuietHours,
   postToMaster,
   normalizeFriendGids,
   acceptFriends,
@@ -53,6 +55,7 @@ const {
   visitFriendForHelp,
 } = require('./friend-visit');
 const { sellAllFruits } = require('./warehouse');
+const stealRipeCache = require('./friend-steal-ripe-cache');
 const {
   getFriendsList,
   setFriendsListCache,
@@ -107,6 +110,25 @@ function computeEffectiveTurbo() {
   if (!win) return false;
   const now = beijingMinutes();
   return now >= win[0] && now < win[1];
+}
+
+/**
+ * 成熟后延迟判定：该好友这一轮是否已过延迟窗口。
+ * - delaySec <= 0（默认）：不做任何时间比较，直接允许（保持旧行为，时钟回拨也不会误判）
+ * - 有延迟但没有起算点：本轮不偷，本轮观测会建立起算点
+ * - 起算点 + 延迟已到：允许偷取
+ */
+function isStealMatureReady(gid, accountId, delaySec) {
+  if (!(delaySec > 0)) return true;
+  try {
+    const record = stealRipeCache.resolve(gid, accountId);
+    const firstRipeSeenSec = record ? Number(record.firstRipeSeenSec) || 0 : 0;
+    if (firstRipeSeenSec <= 0) return false;
+    return getServerTimeSec() >= firstRipeSeenSec + delaySec;
+  } catch {
+    // 读不到观测记录时保守放行，不让缓存故障永久阻断偷菜。
+    return true;
+  }
 }
 
 /** 同步独占模式：进入时暂停其它巡查，退出时按各自开关恢复 */
@@ -189,7 +211,12 @@ let lastEmptyFriendsLogAt = 0;
 
 async function getCachedFriendsList(forceRefresh = false) {
   const turboMode = !!isAutomationOn('friend_turbo_mode');
-  if (!forceRefresh && emptyFriendsListCache && Date.now() - emptyFriendsListCacheAt < EMPTY_FRIENDS_LIST_TTL_MS) {
+  // hasDueFriendSummary() 必须参与判定：某位好友的摘要到期可重试时，
+  // 若继续吃空缓存，摘要恢复后仍要干等到 TTL 结束，表现为「好友回来了但一直不偷」。
+  if (
+    !forceRefresh && !hasDueFriendSummary() &&
+    emptyFriendsListCache && Date.now() - emptyFriendsListCacheAt < EMPTY_FRIENDS_LIST_TTL_MS
+  ) {
     return emptyFriendsListCache;
   }
   if (
@@ -366,8 +393,11 @@ async function checkFriends(options = {}) {
   const doHelp = onlyHelp ? true : (onlySteal || onlyBad ? false : (helpEnabled || turboMode));
   const doSteal = onlySteal ? true : (onlyHelp || onlyBad ? false : (stealEnabled && !turboMode));
   const doBad = onlyBad ? true : (onlyHelp || onlySteal ? false : (badEnabled && !turboMode));
+  // 偷菜独立静默时段：只停偷菜，帮忙/捣乱照常。放最后统一生效（含 onlySteal 调用方）。
+  const stealQuiet = inFriendStealQuietHours();
+  const doStealEffective = doSteal && !stealQuiet;
 
-  const shouldRun = doHelp || doSteal || doBad;
+  const shouldRun = doHelp || doStealEffective || doBad;
 
   if (isCheckingFriends || require('./friend-pet-sync').isPetSyncVisiting() || !userState.gid || !shouldRun) return false;
   if (inFriendQuietHours()) return false;
@@ -378,7 +408,7 @@ async function checkFriends(options = {}) {
   const canContinue = () => generation === friendGeneration && !signal.aborted && isConnected() && isGatewayHealthyForBusiness(getGatewayLoad())
     && isAutomationOn('friend') && !inFriendQuietHours() && (!options.canContinue || options.canContinue());
   const allowedTarget = (target, type) => canContinue() && canScanFriend(toNum(target.gid)) && isAutomationOn(`friend_${type}`)
-    && !(type === 'steal' && computeEffectiveTurbo())
+    && !(type === 'steal' && (computeEffectiveTurbo() || inFriendStealQuietHours()))
     && !getFriendBlacklistDetails(accountId).some(item => Number(item.gid) === Number(target.gid) && item[type === 'steal' ? 'skipSteal' : 'skipHelp']);
   checkDailyReset();
   ensureExpLimitCallback();
@@ -434,8 +464,17 @@ async function checkFriends(options = {}) {
     const helpTargets = [];
     const visitedGids = new Set();
 
+    // 成熟观测每轮都刷新（零额外 RPC），与延迟取值无关；延迟为 0 时判定只是不读它。
+    const matureDelaySec = getStealMatureDelayMinutes(accountId) * 60;
+    let stealDelayedCount = 0;
+    try {
+      stealRipeCache.observe(accountId, rawFriends);
+    } catch (err) {
+      logWarn('好友', `好友成熟观测缓存更新失败: ${err.message}`);
+    }
+
     // Steal targets: friends with stealable crops
-    if (doSteal) {
+    if (doStealEffective) {
       for (const friend of rawFriends) {
         const gid = toNum(friend.gid);
         if (!canScanFriend(gid)) continue;
@@ -448,10 +487,21 @@ async function checkFriends(options = {}) {
         const stealNum = plant ? toNum(plant.steal_plant_num) : 0;
         const level = toNum(friend.level);
 
-        if (stealNum > 0) {
+        if (stealNum > 0 && isStealMatureReady(gid, accountId, matureDelaySec)) {
           stealTargets.push({ gid, name, stealNum, level });
         }
+        else if (stealNum > 0) {
+          stealDelayedCount++;
+        }
         visitedGids.add(gid);
+      }
+      if (stealDelayedCount > 0) {
+        log('好友', `${stealDelayedCount} 位好友成熟未满 ${getStealMatureDelayMinutes(accountId)} 分钟，本轮暂不偷取`, {
+          module: 'friend',
+          event: '偷菜成熟延迟',
+          delayedCount: stealDelayedCount,
+          delayMinutes: getStealMatureDelayMinutes(accountId),
+        });
       }
     }
 
@@ -557,7 +607,7 @@ async function checkFriends(options = {}) {
     const tally = { steal: 0, water: 0, weed: 0, bug: 0, putBug: 0, putWeed: 0 };
 
     // Steal
-    if (stealTargets.length > 0 && doSteal) {
+    if (stealTargets.length > 0 && doStealEffective) {
       let lastVisitAt = null;
       for (const target of stealTargets) {
         // 等待在事务锁外；修改开关、黑名单或停止账号会取消后续访问。
@@ -567,7 +617,7 @@ async function checkFriends(options = {}) {
           if (remaining <= 0) break;
           await pause(Math.min(250, remaining), undefined, { signal });
         }
-        if (!canContinue() || !isAutomationOn('friend_steal') || computeEffectiveTurbo()) break;
+        if (!canContinue() || !isAutomationOn('friend_steal') || computeEffectiveTurbo() || inFriendStealQuietHours()) break;
         if (!allowedTarget(target, 'steal')) continue;
         if (!canOperate(0x2714)) break; // 10004 = steal
         try {
@@ -844,6 +894,9 @@ function stopFriendCheckLoop() {
   // 【2026-08-13】清理极速务农好友列表短 TTL 缓存，避免停止后残留旧名单
   turboFriendsListCache = null;
   turboFriendsListCacheAt = 0;
+  // 停止时一并清空空名单缓存：否则重新启动后仍会继承停止前的「没有好友」判断并空等 5 分钟。
+  emptyFriendsListCache = null;
+  emptyFriendsListCacheAt = 0;
   clearAllInvalidKnownFriendGidCooldown();
   networkEvents.off('friendApplicationReceived', onFriendApplicationReceived);
   friendScheduler.clearAll();

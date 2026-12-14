@@ -218,6 +218,13 @@ const DEFAULT_QUIET_HOURS = {
     end: '07:30'
 };
 
+/** 默认偷菜静默时段：独立于总静默时段，只暂停偷菜，帮忙与捣乱照常 */
+const DEFAULT_STEAL_QUIET_HOURS = {
+    enabled: false,
+    start: '23:00',
+    end: '07:00'
+};
+
 /** 默认植物黑名单（一些特殊/活动作物ID） */
 const DEFAULT_PLANT_BLACKLIST = [20002, 26739, 20059, 20065, 20064, 20060, 20061];
 
@@ -234,6 +241,8 @@ const DEFAULT_ACCOUNT_CONFIG = {
     friendBadRetryDate: '',
     intervals: DEFAULT_INTERVALS,
     friendQuietHours: DEFAULT_QUIET_HOURS,
+    friendStealQuietHours: DEFAULT_STEAL_QUIET_HOURS,
+    stealMatureDelayMinutes: 0,
     knownFriendGids: [],
     friendBlacklist: [],
     ranchFriendBlacklist: [],
@@ -455,6 +464,8 @@ function cloneAccountConfig(config = DEFAULT_ACCOUNT_CONFIG) {
         },
         intervals: { ...config.intervals || DEFAULT_ACCOUNT_CONFIG.intervals },
         friendQuietHours: { ...config.friendQuietHours || DEFAULT_ACCOUNT_CONFIG.friendQuietHours },
+        friendStealQuietHours: { ...config.friendStealQuietHours || DEFAULT_ACCOUNT_CONFIG.friendStealQuietHours },
+        stealMatureDelayMinutes: Math.max(0, Math.min(1440, Number(config.stealMatureDelayMinutes) || 0)),
         knownFriendGids,
         friendBlacklist: normalizeFriendBlacklist(config.friendBlacklist),
         ranchFriendBlacklist: normalizeRanchFriendBlacklist(config.ranchFriendBlacklist),
@@ -503,6 +514,7 @@ let accountDefaults = (() => {
     cfg.automation = { ...DEFAULT_ACCOUNT_CONFIG.automation };
     cfg.intervals = { ...DEFAULT_ACCOUNT_CONFIG.intervals };
     cfg.friendQuietHours = { ...DEFAULT_ACCOUNT_CONFIG.friendQuietHours };
+    cfg.friendStealQuietHours = { ...DEFAULT_ACCOUNT_CONFIG.friendStealQuietHours };
     cfg.knownFriendGids = [];
     cfg.automation.fertilizer_land_types = [...DEFAULT_FERTILIZER_LAND_TYPES];
     return cfg;
@@ -594,6 +606,18 @@ function normalizeAccountConfig(raw, defaults = accountDefaults) {
             end: normalizeTimeString(input.friendQuietHours.end, prev.end || '07:00')
         };
     }
+
+    // 偷菜独立静默时段：只暂停偷菜，不影响帮忙与捣乱
+    if (input.friendStealQuietHours && typeof input.friendStealQuietHours === 'object') {
+        const prev = cfg.friendStealQuietHours || {};
+        cfg.friendStealQuietHours = {
+            enabled: input.friendStealQuietHours.enabled !== undefined
+                ? !!input.friendStealQuietHours.enabled : !!prev.enabled,
+            start: normalizeTimeString(input.friendStealQuietHours.start, prev.start || '23:00'),
+            end: normalizeTimeString(input.friendStealQuietHours.end, prev.end || '07:00')
+        };
+    }
+    cfg.stealMatureDelayMinutes = Math.max(0, Math.min(1440, Number(input.stealMatureDelayMinutes ?? cfg.stealMatureDelayMinutes) || 0));
 
     // 黑名单
     if (input.ranchFriendBlacklist !== undefined) cfg.ranchFriendBlacklist = normalizeRanchFriendBlacklist(input.ranchFriendBlacklist);
@@ -692,6 +716,8 @@ function pickDefaultPlanConfig(raw) {
         prioritize2x2Crops: cfg.prioritize2x2Crops === true,
         intervals: { ...cfg.intervals },
         friendQuietHours: { ...cfg.friendQuietHours },
+        friendStealQuietHours: { ...cfg.friendStealQuietHours },
+        stealMatureDelayMinutes: cfg.stealMatureDelayMinutes,
         emailClaimHour: cfg.emailClaimHour,
         stealDelaySeconds: cfg.stealDelaySeconds,
         plantOrderRandom: cfg.plantOrderRandom,
@@ -940,6 +966,8 @@ function getConfigSnapshot(accountId) {
         friendBadRetryDate: String(cfg.friendBadRetryDate || ''),
         intervals: { ...cfg.intervals },
         friendQuietHours: { ...cfg.friendQuietHours },
+        friendStealQuietHours: { ...cfg.friendStealQuietHours },
+        stealMatureDelayMinutes: Math.max(0, Math.min(1440, Number(cfg.stealMatureDelayMinutes) || 0)),
         knownFriendGids: [...cfg.knownFriendGids || []],
         friendBlacklist: [...cfg.friendBlacklist || []],
         ranchFriendBlacklist: [...cfg.ranchFriendBlacklist || []],
@@ -1024,6 +1052,18 @@ function applyConfigSnapshot(patch = {}, opts = {}) {
             start: normalizeTimeString(patch.friendQuietHours.start, prev.start || '23:00'),
             end: normalizeTimeString(patch.friendQuietHours.end, prev.end || '07:00')
         };
+    }
+    if (patch.friendStealQuietHours && typeof patch.friendStealQuietHours === 'object') {
+        const prev = cfg.friendStealQuietHours || {};
+        cfg.friendStealQuietHours = {
+            enabled: patch.friendStealQuietHours.enabled !== undefined
+                ? !!patch.friendStealQuietHours.enabled : !!prev.enabled,
+            start: normalizeTimeString(patch.friendStealQuietHours.start, prev.start || '23:00'),
+            end: normalizeTimeString(patch.friendStealQuietHours.end, prev.end || '07:00')
+        };
+    }
+    if (patch.stealMatureDelayMinutes !== undefined && patch.stealMatureDelayMinutes !== null) {
+        cfg.stealMatureDelayMinutes = Math.max(0, Math.min(1440, Number(patch.stealMatureDelayMinutes) || 0));
     }
     if (patch.ranchFriendBlacklist !== undefined) cfg.ranchFriendBlacklist = normalizeRanchFriendBlacklist(patch.ranchFriendBlacklist);
     if (Array.isArray(patch.friendBlacklist)) {
@@ -1159,6 +1199,14 @@ function getIntervals(accountId) {
 
 function getFriendQuietHours(accountId) {
     return { ...getAccountConfigSnapshot(accountId).friendQuietHours };
+}
+
+function getFriendStealQuietHours(accountId) {
+    return { ...getAccountConfigSnapshot(accountId).friendStealQuietHours };
+}
+
+function getStealMatureDelayMinutes(accountId) {
+    return Math.max(0, Math.min(1440, Number(getAccountConfigSnapshot(accountId).stealMatureDelayMinutes) || 0));
 }
 
 function getKnownFriendGids(accountId) {
@@ -1921,6 +1969,8 @@ module.exports = {
     getBagPriorityLandTypes,
     getIntervals,
     getFriendQuietHours,
+    getFriendStealQuietHours,
+    getStealMatureDelayMinutes,
     getKnownFriendGids,
     setKnownFriendGids,
     getFriendBlacklist,
