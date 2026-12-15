@@ -720,3 +720,22 @@ test('stopping while a superseded request awaits proxy resolution cannot resurre
   assert.equal(h.children.length, 1);
   assert.equal(h.service.accountSessions.size, 0);
 });
+
+test('account purge succeeds for a code-only account that has no saved uin or profile', async t => {
+  const { service } = harness(t);
+  // code 登录账号可能从未保存 uin/profile，也没有任何进行中的扫码会话。
+  // 删除这类账号时必须按 userId:id 清理元数据即可，不能因为 uin 校验失败抛 409 把删除事务卡死。
+  const codeOnly = { id: '13', userId: 1001 };
+  await assert.doesNotReject(service.purgeAccount(codeOnly));
+
+  // 该账号的 code 元数据按 userId:id 键清理，不影响其他账号
+  const otherKey = '1001:14';
+  service.codeMetadataByAccount.set(otherKey, { issuedAt: 1, expiresAt: 2 });
+  await service.purgeAccount(codeOnly);
+  assert.equal(service.codeMetadataByAccount.has(otherKey), true, 'only the deleted account key is removed');
+
+  // 有 uin 的正常账号删除路径保持原行为
+  const h = await savedProfile(t);
+  await assert.doesNotReject(h.service.purgeAccount(h.account));
+  assert.equal(fs.existsSync(h.service.profilePath(h.profile)), false);
+});

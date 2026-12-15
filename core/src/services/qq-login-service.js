@@ -475,6 +475,18 @@ class QqLoginService {
     return `${account.userId}:${account.id}`;
   }
 
+  /**
+   * 删除路径专用的账号键：不校验证件/uin。
+   * code 登录的账号可能从未记录 uin，此时 accountKey 会抛 409「QQ 账号身份无效」，
+   * 导致 purgeAccount 永远失败、删除事务卡在「正在删除」——而待清理的只是账号自己的
+   * 登录资料和元数据，按 userId:id 定位足够，不需要 uin 有效。
+   */
+  purgeKey(account) {
+    if (!account || !account.id) return '';
+    const userId = account.userId;
+    return `${userId == null ? '' : userId}:${account.id}`;
+  }
+
   sessionIdentity(account) {
     return JSON.stringify([account.userId, String(account.id), String(account.uin || account.qq), account.qqLoginProfile,
       account.qqLoginProtocol || 'napcat', account.proxyMode || 'direct', account.proxyProfileId || null]);
@@ -557,7 +569,12 @@ class QqLoginService {
   }
 
   async purgeAccount(account) {
-    this.codeMetadataByAccount.delete(this.accountKey(account));
+    const key = this.purgeKey(account);
+    if (key) {
+      // 该账号可能只有 code 元数据（从未生成可恢复 profile），或 uin 尚未回填；
+      // 删除时按 userId:id 清理，不因 uin 校验失败把删除事务卡死。
+      this.codeMetadataByAccount.delete(key);
+    }
     const profile = account.qqLoginProfile ? this.profilePath(account.qqLoginProfile) : null;
     const uin = String(account.uin || account.qq || '');
     const items = [...this.trackedItems].filter(item =>
