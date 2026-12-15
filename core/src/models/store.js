@@ -1624,6 +1624,19 @@ function beginAccountDeletion(accountId) {
     return { ...account };
 }
 
+/**
+ * 回滚「正在删除」标记：删除流程中途失败（停止进程超时、清理资料出错等）时调用。
+ * 不回滚的话账号会永远停在 deleting 状态，之后所有修改与删除都返回 409，只能手工改数据文件。
+ */
+function cancelAccountDeletion(accountId) {
+    const data = getAccounts();
+    const account = data.accounts.find(item => item.id === String(accountId));
+    if (!account || !account.deleting) return { rolledBack: false };
+    account.deleting = false;
+    saveAccounts(data);
+    return { rolledBack: true, id: account.id, name: account.name || '' };
+}
+
 function deleteAccount(accountId) {
     const data = getAccounts();
     removeAccountArtifacts(String(accountId));
@@ -1999,6 +2012,7 @@ module.exports = {
     loadAccounts,
     addOrUpdateAccount,
     beginAccountDeletion,
+    cancelAccountDeletion,
     deleteAccount,
     getAccountsByUser,
     deleteAccountsByUser,

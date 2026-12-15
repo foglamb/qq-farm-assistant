@@ -511,20 +511,30 @@ function createDataProvider(deps) {
             if (accountDeletions.has(id)) return accountDeletions.get(id);
             const operation = Promise.resolve().then(async () => {
                 const account = store.beginAccountDeletion(id);
-                refreshControllers.get(id)?.abort();
-                // Issue both cancellations before waiting; stop may itself wait
-                // for the cancelled credential request to settle.
-                const issue = action => { try { return Promise.resolve(action()); } catch (error) { return Promise.reject(error); } };
-                const cancellations = [issue(() => deps.cancelCodeRefresh(id)), issue(() => deps.stopWorkerAndWait(id))];
-                const [results] = await Promise.all([Promise.allSettled(cancellations), Promise.allSettled([manualRefreshes.get(id)])]);
-                const failure = results.find(result => result.status === 'rejected');
-                if (failure) throw failure.reason;
-                await (deps.purgeQqAccount || (account => require('../services/qq-login-service').getQqLoginService().purgeAccount(account)))(account);
-                const data = store.deleteAccount(id);
-                for (const logs of [globalLogs, accountLogs]) {
-                    for (let i = logs.length - 1; i >= 0; i--) if (String(logs[i].accountId) === id) logs.splice(i, 1);
+                // 删除不是原子操作：设置 deleting 之后还要等子进程退出、清登录资料、清缓存。
+                // 任何一步失败（最常见的「账号进程停止超时」）都必须把 deleting 标记回滚，
+                // 否则账号会永久停在「正在删除」，后续修改/删除全部 409，只能手工改数据文件恢复。
+                try {
+                    refreshControllers.get(id)?.abort();
+                    // Issue both cancellations before waiting; stop may itself wait
+                    // for the cancelled credential request to settle.
+                    const issue = action => { try { return Promise.resolve(action()); } catch (error) { return Promise.reject(error); } };
+                    const cancellations = [issue(() => deps.cancelCodeRefresh(id)), issue(() => deps.stopWorkerAndWait(id))];
+                    const [results] = await Promise.all([Promise.allSettled(cancellations), Promise.allSettled([manualRefreshes.get(id)])]);
+                    const failure = results.find(result => result.status === 'rejected');
+                    if (failure) throw failure.reason;
+                    await (deps.purgeQqAccount || (account => require('../services/qq-login-service').getQqLoginService().purgeAccount(account)))(account);
+                    const data = store.deleteAccount(id);
+                    for (const logs of [globalLogs, accountLogs]) {
+                        for (let i = logs.length - 1; i >= 0; i--) if (String(logs[i].accountId) === id) logs.splice(i, 1);
+                    }
+                    return data;
+                } catch (error) {
+                    // 回滚失败不能吞掉原始错误：原错误才是用户/日志需要看到的原因。
+                    try { store.cancelAccountDeletion(id); }
+                    catch (rollbackError) { console.error(`[accounts] 回滚账号 ${id} 的删除标记失败: ${rollbackError.message}`); }
+                    throw error;
                 }
-                return data;
             }).finally(() => { if (accountDeletions.get(id) === operation) accountDeletions.delete(id); });
             accountDeletions.set(id, operation);
             return operation;

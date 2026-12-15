@@ -97,7 +97,10 @@ api.interceptors.response.use((response) => {
       toast.error(getApiErrorMessage(error, `服务器错误（${error.response.status}），请稍后重试`))
     }
     else {
-      toast.error('请求失败，请联系管理员')
+      // 4xx 里 409/400/404 往往带着后端已经写好的中文诊断（例如「账号正在删除，禁止修改」、
+      // 「账号状态已变化或正在刷新 Code，已跳过清理」）。直接替换成通用文案会让用户完全看不出原因，
+      // 所以这里优先展示后端消息，只在后端没给可读文案时才退回通用提示。
+      toast.error(getApiErrorMessage(error, '请求失败，请联系管理员'))
     }
   }
   else if (error.request) {

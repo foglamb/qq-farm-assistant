@@ -44,6 +44,7 @@ function harness(t, options = {}) {
     getAccountAccessRejection: account => account.deleting ? { error: '账号正在删除' } : null,
     store: {
       beginAccountDeletion(id) { const target = accounts.find(item => item.id === id); Object.assign(target, { deleting: true, autoStart: false }); events.push('mark'); return { ...target }; },
+      cancelAccountDeletion(id) { const target = accounts.find(item => item.id === id); if (target?.deleting) { target.deleting = false; events.push('rollback'); return { rolledBack: true }; } return { rolledBack: false }; },
       deleteAccount(id) { events.push('delete'); accounts.splice(accounts.findIndex(item => item.id === id), 1); return { accounts }; },
     },
     cancelCodeRefresh: async () => { events.push('cancel'); },
@@ -70,16 +71,43 @@ test('account deletion waits for exit flush before removing files and preserves 
   assert.deepEqual(h.accountLogs, [{ accountId: '2' }]);
 });
 
-test('profile cleanup failure leaves a stopped retryable account and never reports deletion success', async t => {
+test('failed deletion rolls the deleting mark back so the account stays usable and retryable', async t => {
   let attempts = 0;
   const h = harness(t, { purgeQqAccount: async () => { if (++attempts === 1) throw new Error('fixture cleanup denied'); } });
   await assert.rejects(h.provider.deleteAccount('1'), /cleanup denied/);
-  assert.equal(h.account.deleting, true);
-  assert.equal(h.accounts.length, 2);
+  // 删除失败必须回滚 deleting：否则账号永久停在「正在删除」，后续修改/删除全部 409，只能手工改数据文件。
+  assert.equal(h.account.deleting, false, 'failed deletion must not leave the account poisoned');
+  assert.equal(h.account.autoStart, false, 'the account stays stopped after a failed deletion');
+  assert.equal(h.accounts.length, 2, 'nothing is removed when the transaction fails');
   assert.equal(h.events.includes('delete'), false);
+  assert.equal(h.events.includes('rollback'), true);
+
+  // 回滚后同一账号可以重新发起删除并成功
   await h.provider.deleteAccount('1');
   assert.equal(attempts, 2);
   assert.deepEqual(h.accounts.map(item => item.id), ['2']);
+});
+
+test('stop timeout during deletion rolls back instead of pinning the account in deleting', async t => {
+  const h = harness(t, { stopWorkerAndWait: async () => { throw new Error('账号进程停止超时，删除已中止'); } });
+  await assert.rejects(h.provider.deleteAccount('1'), /停止超时/);
+  assert.equal(h.account.deleting, false, 'a worker that will not exit must not permanently mark the account as deleting');
+  assert.equal(h.accounts.length, 2);
+  assert.equal(h.events.includes('delete'), false);
+});
+
+test('rolling back the deletion mark is idempotent and clears blocked writes', () => {
+  const account = store.addOrUpdateAccount({ userId: 1001, platform: 'qq' }).accounts.at(-1);
+  store.beginAccountDeletion(account.id);
+  assert.throws(() => store.addOrUpdateAccount({ id: account.id, code: 'late' }), /删除/);
+
+  assert.equal(store.cancelAccountDeletion(account.id).rolledBack, true);
+  assert.equal(store.getAccounts().accounts.find(item => item.id === account.id).deleting, false);
+  assert.equal(store.loadAccounts().accounts.find(item => item.id === account.id).deleting, false, 'rollback must be persisted');
+  assert.doesNotThrow(() => store.addOrUpdateAccount({ id: account.id, code: 'after-rollback' }));
+
+  assert.equal(store.cancelAccountDeletion(account.id).rolledBack, false, 'second rollback is a no-op');
+  assert.equal(store.cancelAccountDeletion('does-not-exist').rolledBack, false);
 });
 
 test('concurrent account deletion requests share a single exit and cleanup', async t => {
